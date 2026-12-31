@@ -1,6 +1,6 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::emit::EmitResult;
+use crate::emit::{EmitResult, UndoResult};
 use crate::git::ResolvedRange;
 use crate::planner::converge::ConvergenceReport;
 
@@ -15,10 +15,22 @@ pub struct PlanOutput<'a> {
     pub emit: Option<&'a EmitResult>,
 }
 
+/// Self-contained editable plan file written by `plan --save-plan` and consumed by `apply --from-plan`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedPlan {
+    pub schema_version: u32,
+    pub range: ResolvedRange,
+    pub total_files: usize,
+    pub total_units: usize,
+    pub graph_edges: usize,
+    pub report: ConvergenceReport,
+}
+
 #[derive(Debug, Serialize)]
 pub struct VerifyLayerStatus {
     pub rev: String,
     pub commit_sha: String,
+    pub ancestry_ok: bool,
     pub passed: bool,
     pub new_error_count: usize,
     pub sample_error: Option<String>,
@@ -30,11 +42,12 @@ pub struct VerifyOutput {
     pub base: String,
     pub oracles_used: Vec<String>,
     pub baseline_preexisting_errors: usize,
+    pub strict: bool,
     pub all_passed: bool,
     pub layers: Vec<VerifyLayerStatus>,
 }
 
-pub fn print_plan_human(out: &PlanOutput<'_>) {
+pub fn print_plan_human(out: &PlanOutput<'_>, print_stack_md: bool) {
     println!(
         "diffslice  {}..{}  ({} files, {} units, {} dependency edges)",
         out.range.base_label,
@@ -46,6 +59,20 @@ pub fn print_plan_human(out: &PlanOutput<'_>) {
 
     if let Some(warn) = &out.range.dirty_warning {
         println!("  [warn] {warn}");
+    }
+
+    if !out.range.untracked_included.is_empty() {
+        println!(
+            "  [warn] {} untracked file(s) included in working-tree snapshot: {}",
+            out.range.untracked_included.len(),
+            out.range
+                .untracked_included
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
 
     if !out.report.oracles_used.is_empty() {
@@ -69,13 +96,13 @@ pub fn print_plan_human(out: &PlanOutput<'_>) {
     }
 
     println!();
-    println!("  #  SLICE                    LAYER    FILES  CHURN       STATUS");
-    println!("  --------------------------------------------------------------------");
+    println!("  #  SLICE                    LAYER       FILES  CHURN       STATUS");
+    println!("  -----------------------------------------------------------------------");
     for s in &out.report.slices {
         let churn = format!("+{}/-{}", s.added_lines, s.removed_lines);
         let status = if s.verified { "VERIFIED" } else { "STATIC" };
         println!(
-            "  {:<2} {:<24} {:<8} {:<6} {:<11} {}",
+            "  {:<2} {:<24} {:<11} {:<6} {:<11} {}",
             s.index,
             truncate(&s.slug, 24),
             s.layer.slug(),
@@ -108,12 +135,19 @@ pub fn print_plan_human(out: &PlanOutput<'_>) {
             let br = l.branch.as_deref().unwrap_or(&l.slug);
             let short_sha = &l.commit_sha[..l.commit_sha.len().min(8)];
             println!(
-                "    {:02}. {}  ({})  <- {}",
-                l.index, br, short_sha, l.parent_ref
+                "    {:02}. {}  ({})  <- {}   \"{}\"",
+                l.index, br, short_sha, l.parent_ref, l.title
             );
+        }
+        if !emit.pruned_branches.is_empty() {
+            println!("  [pruned] {}", emit.pruned_branches.join(", "));
         }
         for w in &emit.warnings {
             println!("  [warn] {w}");
+        }
+        if print_stack_md {
+            println!();
+            println!("{}", emit.stack_markdown);
         }
         if !emit.next_steps.is_empty() {
             println!();
@@ -140,9 +174,14 @@ pub fn print_verify_human(out: &VerifyOutput) {
     println!();
     for l in &out.layers {
         let mark = if l.passed { "PASS" } else { "FAIL" };
+        let anc = if l.ancestry_ok {
+            "ancestry=ok"
+        } else {
+            "ancestry=BROKEN"
+        };
         let short = &l.commit_sha[..l.commit_sha.len().min(8)];
         println!(
-            "  [{mark}] {} ({short})  new_errors={}  ({} ms)",
+            "  [{mark}] {} ({short})  {anc}  new_errors={}  ({} ms)",
             l.rev, l.new_error_count, l.duration_ms
         );
         if let Some(err) = &l.sample_error {
@@ -151,10 +190,38 @@ pub fn print_verify_human(out: &VerifyOutput) {
     }
 }
 
-fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max {
+pub fn print_undo_human(res: &UndoResult) {
+    println!("diffslice undo complete:");
+    for r in &res.reverted_refs {
+        println!("  [reverted] {r}");
+    }
+    for d in &res.deleted_refs {
+        println!("  [deleted]  {d}");
+    }
+}
+
+/// UTF-8 safe string truncation by Unicode scalar count (never panics on multi-byte characters).
+fn truncate(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
         s.to_string()
+    } else if max_chars <= 3 {
+        s.chars().take(max_chars).collect()
     } else {
-        format!("{}...", &s[..max.saturating_sub(3)])
+        let head: String = s.chars().take(max_chars - 3).collect();
+        format!("{head}...")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_handles_multibyte_utf8_safely() {
+        let s = "çğışöü-çğışöü-uzun-dal-adı-test";
+        let t = truncate(s, 12);
+        assert_eq!(t.chars().count(), 12);
+        assert!(t.ends_with("..."));
     }
 }

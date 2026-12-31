@@ -2,21 +2,21 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
-use crate::config::RuntimeConfig;
+use crate::config::{CommitStyle, RuntimeConfig};
 use crate::emit::EmitMode;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "diffslice",
     version,
-    about = "Split large AI diffs into compiling, lossless Git or gh-stack PR layers (pure Rust, zero LLM)."
+    about = "Split large AI diffs into compiling, lossless Git, GitHub (`gh stack`), or GitLab PR layers (pure Rust, zero LLM)."
 )]
 pub struct Cli {
     /// Path inside the target Git repository (defaults to current working directory).
     #[arg(long, global = true)]
     pub repo: Option<PathBuf>,
 
-    /// Emit machine-readable JSON output for CI pipelines and AI agent harnesses.
+    /// Emit machine-readable JSON output (including structured JSON errors) for CI and AI agents.
     #[arg(long, global = true)]
     pub json: bool,
 
@@ -32,21 +32,36 @@ pub enum Commands {
     /// Plan, verify, and materialize stacked branches or atomic compiling commits.
     Apply(ApplyArgs),
 
-    /// Verify that an existing sequence of Git branches/commits compiles at every layer.
+    /// Verify that an existing sequence of Git branches/commits descends linearly and compiles at every layer.
     Verify(VerifyArgs),
 
-    /// Install a `SKILL.md` definition for Claude Code and/or Codex CLI.
+    /// Atomically undo the last `diffslice apply` ref changes recorded in `.git/diffslice/last-apply.json`.
+    Undo(UndoArgs),
+
+    /// Install a `SKILL.md` runbook for Claude Code and/or Codex CLI.
     InitSkill(InitSkillArgs),
 }
 
 #[derive(Debug, Clone, Args)]
 pub struct SharedSliceArgs {
-    /// Git commit range (e.g. `main..HEAD`). Auto-detects `main`/`master` if omitted.
+    /// Git commit range (e.g. `main..HEAD`). Auto-detects CI base / `origin/HEAD` / `main` if omitted.
     pub range: Option<String>,
 
-    /// Slice uncommitted working-tree changes (tracked + untracked) relative to HEAD/base.
-    #[arg(long)]
+    /// Slice uncommitted working-tree changes relative to HEAD (or `merge-base(base, HEAD)`).
+    #[arg(long, conflicts_with = "staged")]
     pub uncommitted: bool,
+
+    /// Slice only staged changes currently in the Git index (never sweeps untracked files).
+    #[arg(long, conflicts_with = "uncommitted")]
+    pub staged: bool,
+
+    /// With `--uncommitted`: exclude untracked files (`git add -u` instead of `git add -A`).
+    #[arg(long, requires = "uncommitted")]
+    pub no_untracked: bool,
+
+    /// Exclude matching paths or suffixes (e.g. `--exclude .env --exclude *.log`). Repeatable.
+    #[arg(long = "exclude")]
+    pub excludes: Vec<String>,
 
     /// Soft line-of-code target per slice (default: 350).
     #[arg(long)]
@@ -65,12 +80,28 @@ pub struct SharedSliceArgs {
     pub python_extra_cmd: Option<String>,
 
     /// Skip compiler-oracle verification and emit the fast static AST/graph partition only.
-    #[arg(long)]
+    #[arg(long, overrides_with = "verify")]
     pub no_verify: bool,
 
+    /// Explicitly enable compiler-oracle verification (overrides `no_verify = true` in `.diffslice.toml`).
+    #[arg(long, overrides_with = "no_verify")]
+    pub verify: bool,
+
     /// Keep test files colocated in the same slice as the source module they test.
-    #[arg(long)]
+    #[arg(long, overrides_with = "no_colocate_tests")]
     pub colocate_tests: bool,
+
+    /// Keep tests in a dedicated final layer (overrides `colocate_tests = true` in `.diffslice.toml`).
+    #[arg(long, overrides_with = "colocate_tests")]
+    pub no_colocate_tests: bool,
+
+    /// Wall-clock timeout in seconds per oracle invocation (`0` disables timeout; default: 120).
+    #[arg(long)]
+    pub oracle_timeout: Option<u64>,
+
+    /// Print per-slice verification progress and failing diagnostics to stderr.
+    #[arg(short, long)]
+    pub verbose: bool,
 }
 
 impl SharedSliceArgs {
@@ -89,9 +120,19 @@ impl SharedSliceArgs {
         }
         if self.no_verify {
             cfg.no_verify = true;
+        } else if self.verify {
+            cfg.no_verify = false;
         }
         if self.colocate_tests {
             cfg.colocate_tests = true;
+        } else if self.no_colocate_tests {
+            cfg.colocate_tests = false;
+        }
+        if let Some(t) = self.oracle_timeout {
+            cfg.oracle_timeout_secs = t;
+        }
+        if self.verbose {
+            cfg.verbose = true;
         }
     }
 }
@@ -100,12 +141,20 @@ impl SharedSliceArgs {
 pub struct PlanArgs {
     #[command(flatten)]
     pub shared: SharedSliceArgs,
+
+    /// Save the verified plan to a JSON file that can be edited and passed to `apply --from-plan`.
+    #[arg(long)]
+    pub save_plan: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
 pub struct ApplyArgs {
     #[command(flatten)]
     pub shared: SharedSliceArgs,
+
+    /// Apply a previously saved (and optionally customized) JSON plan file without re-running cold oracles.
+    #[arg(long)]
+    pub from_plan: Option<PathBuf>,
 
     /// Output stack backend.
     #[arg(long, value_enum, default_value_t = EmitMode::GitStack)]
@@ -123,12 +172,48 @@ pub struct ApplyArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// For `--emit gh-stack`: also run `gh stack submit --auto` (creates Draft PRs by default).
+    /// Allow overwriting existing local branches (never overwrites currently checked-out branches).
+    #[arg(short, long)]
+    pub force: bool,
+
+    /// Also remove stale branches under `<prefix>/*` left over from an earlier stack run.
+    #[arg(long)]
+    pub prune_prefix: bool,
+
+    /// Commit subject format (`conventional` or `slice`).
+    #[arg(long, value_enum)]
+    pub commit_style: Option<CommitStyle>,
+
+    /// Optional prefix prepended to every emitted commit/PR subject (e.g. `[PROJ-123]`).
+    #[arg(long)]
+    pub title_prefix: Option<String>,
+
+    /// Append a DCO `Signed-off-by` trailer to every emitted commit.
+    #[arg(short = 's', long)]
+    pub signoff: bool,
+
+    /// GPG/SSH-sign every emitted commit (`-S`), overriding `commit.gpgsign`.
+    #[arg(short = 'S', long, overrides_with = "no_gpg_sign")]
+    pub gpg_sign: bool,
+
+    /// Disable GPG/SSH commit signing even if `commit.gpgsign = true`.
+    #[arg(long, overrides_with = "gpg_sign")]
+    pub no_gpg_sign: bool,
+
+    /// Additional commit trailer lines (e.g. `--trailer "Ticket: PROJ-123"`). Repeatable.
+    #[arg(long = "trailer")]
+    pub trailers: Vec<String>,
+
+    /// Print the Markdown PR/MR stack navigation table to stdout in human mode.
+    #[arg(long)]
+    pub print_stack_md: bool,
+
+    /// For `--emit gh-stack` / `--emit glab-stack`: push and open Draft PRs/MRs automatically.
     #[arg(long)]
     pub submit: bool,
 
-    /// Combine with `--submit` to mark submitted PRs ready for review (`--open`).
-    #[arg(long)]
+    /// Combine with `--submit` to mark submitted PRs/MRs ready for review (non-draft).
+    #[arg(long, requires = "submit")]
     pub open: bool,
 }
 
@@ -144,6 +229,25 @@ pub struct VerifyArgs {
     /// Custom verification command overriding auto-detected language oracles.
     #[arg(long)]
     pub verify_cmd: Option<String>,
+
+    /// Optional extra verification command for Python (e.g. `pytest --collect-only`).
+    #[arg(long)]
+    pub python_extra_cmd: Option<String>,
+
+    /// Fail if the top layer has any pre-existing compiler errors (disables Baseline Diagnostic-Diff leniency).
+    #[arg(long)]
+    pub strict: bool,
+
+    /// Wall-clock timeout in seconds per oracle invocation (`0` disables timeout; default: 120).
+    #[arg(long)]
+    pub oracle_timeout: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+pub struct UndoArgs {
+    /// Revert even if emitted branches were moved manually after `diffslice apply`.
+    #[arg(short, long)]
+    pub force: bool,
 }
 
 #[derive(Debug, Args)]
@@ -151,4 +255,16 @@ pub struct InitSkillArgs {
     /// Comma-separated agent targets (default: `claude,codex`).
     #[arg(long, default_value = "claude,codex")]
     pub target: String,
+
+    /// Overwrite existing `SKILL.md` files.
+    #[arg(short, long)]
+    pub force: bool,
+
+    /// Install under the user's home directory (`~/.claude/...`, `~/.agents/...`) instead of the repo.
+    #[arg(long)]
+    pub global: bool,
+
+    /// Print the generated `SKILL.md` to stdout without writing any files.
+    #[arg(long)]
+    pub print: bool,
 }

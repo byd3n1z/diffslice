@@ -1,4 +1,5 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::Path;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -8,9 +9,9 @@ use crate::config::RuntimeConfig;
 use crate::error::{DiffSliceError, Result};
 use crate::git::diff::FileDiff;
 use crate::git::synth::{PrefixState, verify_lossless_tree, write_prefix_tree};
-use crate::git::worktree::ScratchWorktree;
+use crate::git::worktree::{ScratchWorktree, check_interrupted};
 use crate::git::{GitRepo, ResolvedRange};
-use crate::oracle::{Diagnostic, Oracle};
+use crate::oracle::{Diagnostic, Oracle, OracleContext, Severity, count_error_signatures};
 use crate::planner::partition::{PlannedSlice, finalize_slices};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,11 +58,13 @@ pub fn converge_and_verify(req: ConvergeRequest<'_>) -> Result<ConvergenceReport
         mut notes,
         cfg,
     } = req;
+
     let start = Instant::now();
     let oracles_used: Vec<String> = oracles.iter().map(|o| o.name()).collect();
     let mut events = Vec::new();
     let mut oracle_runs = 0usize;
     let mut baseline_preexisting_errors = 0usize;
+    let mut oracles_actually_verified = false;
 
     let mut raw_slices: Vec<Vec<usize>> = initial_slices
         .into_iter()
@@ -69,37 +72,54 @@ pub fn converge_and_verify(req: ConvergeRequest<'_>) -> Result<ConvergenceReport
         .filter(|u| !u.is_empty())
         .collect();
 
-    if !oracles.is_empty() && raw_slices.len() > 1 {
-        let mut wt = ScratchWorktree::create(repo, &range.base_commit)?;
+    if !oracles.is_empty() && !raw_slices.is_empty() {
+        let mut wt = ScratchWorktree::create(repo, &range.base_commit, &cfg.link_paths)?;
         let root_venv = wt.root_venv_dir();
+        let pycache_dir = wt.pycache_dir().to_path_buf();
 
-        // 1. Baseline oracle snapshot on HEAD (full cumulative state).
+        // 1. Baseline oracle snapshot on full target (`HEAD` / `WORKTREE` / `INDEX`).
+        //    Runs even when `raw_slices.len() == 1` so `VERIFIED` is never stamped without running!
         let all_unit_ids: Vec<usize> = (0..dag.units.len()).collect();
         let full_state = PrefixState::build(file_diffs, &dag.units, &all_unit_ids);
         wt.materialize(&full_state)?;
 
-        let mut baseline_sigs: HashSet<String> = HashSet::new();
+        let mut baseline_counts: HashMap<String, usize> = HashMap::new();
+        let mut baseline_exit_codes: HashMap<String, i32> = HashMap::new();
+
         for oracle in oracles {
+            check_interrupted()?;
             oracle_runs += 1;
-            let outcome = oracle.run(&wt.path, root_venv.as_deref())?;
-            if outcome.exit_code != 0 && outcome.diagnostics.is_empty() {
+            let ctx = OracleContext {
+                worktree_root: &wt.path,
+                repo_root: &repo.root,
+                root_venv: root_venv.as_deref(),
+                pycache_dir: &pycache_dir,
+                timeout_secs: cfg.oracle_timeout_secs,
+            };
+            let outcome = oracle.run(&ctx)?;
+            let err_count = outcome.error_diagnostics().count();
+            if outcome.exit_code != 0 && err_count == 0 {
                 return Err(DiffSliceError::Oracle(format!(
-                    "Target `{}` fails oracle `{}` (exit {}) with no structured diagnostics. Fix target first or pass `--no-verify`.\n{}",
+                    "Target `{}` fails oracle `{}` (exit {}) with no structured error diagnostics. Fix target first or pass `--no-verify`.\n{}",
                     range.target_label,
                     outcome.oracle_name,
                     outcome.exit_code,
                     outcome.raw_output_snippet
                 )));
             }
-            for diag in outcome.diagnostics {
-                baseline_sigs.insert(diag.signature);
+            baseline_exit_codes.insert(outcome.oracle_name.clone(), outcome.exit_code);
+            for (sig, cnt) in count_error_signatures(&outcome.oracle_name, &outcome.diagnostics) {
+                *baseline_counts.entry(sig).or_insert(0) += cnt;
             }
         }
 
-        baseline_preexisting_errors = baseline_sigs.len();
+        // Purge any build artifacts created while checking HEAD before verifying Slice 1.
+        wt.purge_generated_artifacts();
+
+        baseline_preexisting_errors = baseline_counts.values().sum();
         if baseline_preexisting_errors > 0 {
             notes.push(format!(
-                "Baseline Diagnostic-Diff mode active: target `{}` has {baseline_preexisting_errors} pre-existing diagnostic(s); intermediate slices must introduce 0 new errors.",
+                "Baseline Diagnostic-Diff mode active: target `{}` has {baseline_preexisting_errors} pre-existing error(s); intermediate slices must introduce 0 new errors.",
                 range.target_label
             ));
         }
@@ -110,6 +130,7 @@ pub fn converge_and_verify(req: ConvergeRequest<'_>) -> Result<ConvergenceReport
         let mut visited_states: HashSet<Vec<Vec<usize>>> = HashSet::new();
 
         while k + 1 < raw_slices.len() {
+            check_interrupted()?;
             visited_states.insert(canonical_partition(&raw_slices));
 
             let prefix_units: Vec<usize> = raw_slices[..=k]
@@ -121,27 +142,87 @@ pub fn converge_and_verify(req: ConvergeRequest<'_>) -> Result<ConvergenceReport
 
             let mut new_diags: Vec<Diagnostic> = Vec::new();
             let mut opaque_failure = false;
+            let mut sample_failure_msg: Option<String> = None;
 
             for oracle in oracles {
+                check_interrupted()?;
                 oracle_runs += 1;
-                let outcome = oracle.run(&wt.path, root_venv.as_deref())?;
+                let ctx = OracleContext {
+                    worktree_root: &wt.path,
+                    repo_root: &repo.root,
+                    root_venv: root_venv.as_deref(),
+                    pycache_dir: &pycache_dir,
+                    timeout_secs: cfg.oracle_timeout_secs,
+                };
+                let outcome = oracle.run(&ctx)?;
+                let mut seen_this_run: HashMap<String, usize> = HashMap::new();
                 let mut added_here = 0usize;
+                let mut total_errors_here = 0usize;
+
                 for diag in outcome.diagnostics {
-                    if !baseline_sigs.contains(&diag.signature) {
+                    if diag.severity != Severity::Error {
+                        continue;
+                    }
+                    total_errors_here += 1;
+                    let key = format!("{}::{}", outcome.oracle_name, diag.signature);
+                    let seen = seen_this_run.entry(key.clone()).or_insert(0);
+                    *seen += 1;
+                    let allowed = baseline_counts.get(&key).copied().unwrap_or(0);
+                    if *seen > allowed {
+                        if sample_failure_msg.is_none() {
+                            sample_failure_msg = Some(diag.raw_line.clone());
+                        }
                         new_diags.push(diag);
                         added_here += 1;
                     }
                 }
-                if outcome.exit_code != 0 && added_here == 0 && baseline_sigs.is_empty() {
+
+                // Soundness guard: NEVER swallow an unparsed non-zero exit code just because
+                // `baseline_counts` is non-empty!
+                let baseline_exit = baseline_exit_codes
+                    .get(&outcome.oracle_name)
+                    .copied()
+                    .unwrap_or(0);
+                if outcome.exit_code != 0
+                    && (total_errors_here == 0 || (baseline_exit == 0 && added_here == 0))
+                {
                     opaque_failure = true;
+                    if sample_failure_msg.is_none() {
+                        sample_failure_msg = Some(
+                            outcome
+                                .raw_output_snippet
+                                .lines()
+                                .find(|l| !l.trim().is_empty())
+                                .unwrap_or("non-zero oracle exit")
+                                .to_string(),
+                        );
+                    }
                 }
             }
 
+            wt.purge_generated_artifacts();
+
             if new_diags.is_empty() && !opaque_failure {
-                // Intermediate slice k compiles cleanly!
+                if cfg.verbose {
+                    eprintln!(
+                        "  [ok] slice #{}/{} verified cleanly",
+                        k + 1,
+                        raw_slices.len()
+                    );
+                }
                 k += 1;
                 moves_on_k = 0;
                 continue;
+            }
+
+            if cfg.verbose
+                && let Some(ref msg) = sample_failure_msg
+            {
+                eprintln!(
+                    "  [retry] slice #{}/{} failed: {msg}",
+                    k + 1,
+                    raw_slices.len()
+                );
             }
 
             // Try Move 1 (Pull Provider) and Move 2 (Push Consumer) within the move budget.
@@ -182,11 +263,15 @@ pub fn converge_and_verify(req: ConvergeRequest<'_>) -> Result<ConvergenceReport
                 let next = raw_slices.remove(k + 1);
                 let count = next.len();
                 raw_slices[k].extend(next);
+                let reason = sample_failure_msg
+                    .as_deref()
+                    .map(|m| format!(" (trigger: {m})"))
+                    .unwrap_or_default();
                 events.push(ConvergenceEvent {
                     slice_index: k + 1,
                     action: "coalesce".to_string(),
                     detail: format!(
-                        "merged slice #{} (+{count} unit(s)) into slice #{} to restore compilation",
+                        "merged slice #{} (+{count} unit(s)) into slice #{} to restore compilation{reason}",
                         k + 2,
                         k + 1
                     ),
@@ -195,11 +280,12 @@ pub fn converge_and_verify(req: ConvergeRequest<'_>) -> Result<ConvergenceReport
             }
         }
 
+        oracles_actually_verified = oracle_runs > 0;
         wt.cleanup()?;
     }
 
     // 3. Finalize slice metadata, materialize every prefix tree SHA, and prove losslessness.
-    let mut slices = finalize_slices(dag, raw_slices);
+    let mut slices = finalize_slices(dag, raw_slices, &cfg.exclude_from_loc);
     let mut cumulative: Vec<usize> = Vec::new();
     let mut last_tree_sha = range.base_tree.clone();
 
@@ -208,7 +294,7 @@ pub fn converge_and_verify(req: ConvergeRequest<'_>) -> Result<ConvergenceReport
         let state = PrefixState::build(file_diffs, &dag.units, &cumulative);
         let tree_sha = write_prefix_tree(repo, &range.base_tree, &state)?;
         slice.tree_sha = Some(tree_sha.clone());
-        slice.verified = !oracles.is_empty();
+        slice.verified = oracles_actually_verified;
         last_tree_sha = tree_sha;
     }
 
@@ -227,15 +313,16 @@ pub fn converge_and_verify(req: ConvergeRequest<'_>) -> Result<ConvergenceReport
     })
 }
 
-/// Move 1: Pull a missing symbol/file provider (plus its transitive dependencies in slices > k)
-/// earlier into slice `k`.
+/// Move 1: Pull a missing symbol/module provider (plus its transitive dependencies in slices > k)
+/// earlier into slice `k`. Uses deterministic `BTreeSet` ordering and NEVER performs loose
+/// substring path matching on property names like `"id"`.
 fn try_pull_provider(
     raw_slices: &[Vec<usize>],
     k: usize,
     dag: &DependencyGraph,
     new_diags: &[Diagnostic],
 ) -> Option<(Vec<Vec<usize>>, String)> {
-    let mut later_units: HashSet<usize> = HashSet::new();
+    let mut later_units: BTreeSet<usize> = BTreeSet::new();
     for s in &raw_slices[(k + 1)..] {
         later_units.extend(s.iter().copied());
     }
@@ -247,20 +334,14 @@ fn try_pull_provider(
         let Some(sym) = &diag.missing_symbol else {
             continue;
         };
-        let sym_tail = sym
-            .rsplit('/')
-            .next()
-            .unwrap_or(sym)
-            .trim_end_matches(".js")
-            .trim_end_matches(".ts")
-            .trim_end_matches(".py");
 
         let mut matches: Vec<usize> = Vec::new();
         for &uid in &later_units {
             let u = &dag.units[uid];
-            let defines_sym = u.defined_symbols.contains(sym)
-                || (!sym_tail.is_empty() && u.path.contains(sym_tail));
-            if defines_sym {
+            let defines_sym = u.defined_symbols.contains(sym);
+            let matches_mod_path =
+                diag.is_module_error && module_specifier_matches_path(sym, &u.path);
+            if defines_sym || matches_mod_path {
                 matches.push(uid);
             }
         }
@@ -277,7 +358,7 @@ fn try_pull_provider(
     }
 
     // Include transitive predecessors of the providers that also live in later slices.
-    let mut to_pull: HashSet<usize> = HashSet::new();
+    let mut to_pull: BTreeSet<usize> = BTreeSet::new();
     let mut queue: VecDeque<usize> = target_providers.into_iter().collect();
     while let Some(uid) = queue.pop_front() {
         if !later_units.contains(&uid) || !to_pull.insert(uid) {
@@ -290,7 +371,6 @@ fn try_pull_provider(
         }
     }
 
-    // Avoid collapsing all remaining slices via a single pull (let Move 2 or Move 3 decide).
     if to_pull.is_empty() || to_pull.len() >= later_units.len() {
         return None;
     }
@@ -312,6 +392,61 @@ fn try_pull_provider(
     ))
 }
 
+fn module_specifier_matches_path(specifier: &str, path: &str) -> bool {
+    let norm_spec = specifier
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .replace(['.', '\\'], "/");
+    let clean = norm_spec
+        .trim_start_matches("./")
+        .trim_start_matches("../")
+        .trim_end_matches(".js")
+        .trim_end_matches(".ts")
+        .trim_end_matches(".tsx")
+        .trim_end_matches(".mts")
+        .trim_end_matches(".py");
+    if clean.is_empty() {
+        return false;
+    }
+
+    let p_no_ext = strip_known_ext(path);
+    if p_no_ext == clean || p_no_ext.ends_with(&format!("/{clean}")) {
+        return true;
+    }
+    if let Some(dir) = p_no_ext
+        .strip_suffix("/index")
+        .or_else(|| p_no_ext.strip_suffix("/__init__"))
+        && (dir == clean || dir.ends_with(&format!("/{clean}")))
+    {
+        return true;
+    }
+
+    // Exact file-stem match only when the specifier itself is a single path segment (e.g. `models`).
+    if !clean.contains('/') {
+        let stem = Path::new(path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if stem == clean {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_known_ext(path: &str) -> &str {
+    for ext in [
+        ".d.ts", ".tsx", ".ts", ".mts", ".cts", ".jsx", ".js", ".mjs", ".cjs", ".pyi", ".py",
+        ".go", ".rs",
+    ] {
+        if let Some(s) = path.strip_suffix(ext) {
+            return s;
+        }
+    }
+    path
+}
+
 /// Move 2: Push failing consumer units inside slice `k` that have no in-slice dependents forward
 /// to slice `k + 1`, preserving the total number of slices.
 fn try_push_consumer(
@@ -320,13 +455,14 @@ fn try_push_consumer(
     dag: &DependencyGraph,
     new_diags: &[Diagnostic],
 ) -> Option<(Vec<Vec<usize>>, String)> {
-    let slice_k_set: HashSet<usize> = raw_slices[k].iter().copied().collect();
-    let failing_files: HashSet<&str> = new_diags.iter().filter_map(|d| d.file.as_deref()).collect();
+    let slice_k_set: BTreeSet<usize> = raw_slices[k].iter().copied().collect();
+    let failing_files: BTreeSet<&str> =
+        new_diags.iter().filter_map(|d| d.file.as_deref()).collect();
     if failing_files.is_empty() {
         return None;
     }
 
-    let mut to_push: HashSet<usize> = HashSet::new();
+    let mut to_push: BTreeSet<usize> = BTreeSet::new();
     let mut queue: VecDeque<usize> = VecDeque::new();
 
     for &uid in &raw_slices[k] {
@@ -339,7 +475,6 @@ fn try_push_consumer(
         }
     }
 
-    // Also include any in-slice successors of pushed units so DAG order stays intact.
     while let Some(uid) = queue.pop_front() {
         if !slice_k_set.contains(&uid) || !to_push.insert(uid) {
             continue;
@@ -351,7 +486,6 @@ fn try_push_consumer(
         }
     }
 
-    // Only push if at least 1 unit remains in slice `k` (otherwise pushing empties slice `k`).
     if to_push.is_empty() || to_push.len() >= raw_slices[k].len() {
         return None;
     }

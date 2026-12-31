@@ -1,4 +1,7 @@
-use crate::emit::{EmitMode, EmitResult, EmittedLayer, build_commit_message, build_stack_markdown};
+use crate::emit::{
+    EmitMode, EmitOptions, EmitResult, EmittedLayer, build_commit_message, build_stack_markdown,
+    prepare_ref_updates, save_undo_manifest, shell_quote,
+};
 use crate::error::{DiffSliceError, Result};
 use crate::git::{GitRepo, ResolvedRange};
 use crate::planner::partition::PlannedSlice;
@@ -10,7 +13,7 @@ pub fn emit_commits(
     range: &ResolvedRange,
     slices: &[PlannedSlice],
     branch_name: &str,
-    dry_run: bool,
+    opts: &EmitOptions,
 ) -> Result<EmitResult> {
     let mut parent_commit = range.base_commit.clone();
     let mut parent_label = range.base_label.clone();
@@ -24,13 +27,13 @@ pub fn emit_commits(
                 slice.index
             ))
         })?;
-        let msg = build_commit_message(slice.index, total, &slice.slug, &slice.files);
+        let msg = build_commit_message(repo, slice, total, opts);
         let title = msg.lines().next().unwrap_or(&slice.slug).to_string();
 
-        let commit_sha = if dry_run {
+        let commit_sha = if opts.dry_run {
             format!("dry-run-{:02}", slice.index)
         } else {
-            repo.commit_tree(&tree_sha, &parent_commit, &msg)?
+            repo.commit_tree(&tree_sha, &parent_commit, &msg, opts.gpg_sign)?
         };
 
         layers.push(EmittedLayer {
@@ -47,22 +50,33 @@ pub fn emit_commits(
         parent_label = commit_sha[..commit_sha.len().min(8)].to_string();
     }
 
-    if !dry_run && !layers.is_empty() {
-        repo.update_branch_ref(branch_name, &parent_commit)?;
+    let mut warnings = Vec::new();
+    if !opts.dry_run && !layers.is_empty() {
+        let target = vec![(branch_name.to_string(), parent_commit)];
+        let (updates, _pruned, prep_warnings) =
+            prepare_ref_updates(repo, &target, None, opts.force, false)?;
+        warnings.extend(prep_warnings);
+        repo.apply_ref_updates_atomic(&updates, "diffslice: emit commits")?;
+        save_undo_manifest(repo, EmitMode::Commits, &updates)?;
     }
 
     let stack_markdown = build_stack_markdown(&range.base_label, &layers);
     let next_steps = vec![
-        format!("git log --oneline {}..{branch_name}", range.base_label),
-        format!("git push -u origin {branch_name}"),
+        format!(
+            "git log --oneline {}..{}",
+            shell_quote(&range.base_label),
+            shell_quote(branch_name)
+        ),
+        format!("git push -u origin {}", shell_quote(branch_name)),
     ];
 
     Ok(EmitResult {
         mode: EmitMode::Commits,
-        dry_run,
+        dry_run: opts.dry_run,
         layers,
         stack_markdown,
-        warnings: Vec::new(),
+        warnings,
         next_steps,
+        pruned_branches: Vec::new(),
     })
 }

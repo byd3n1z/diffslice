@@ -2,25 +2,32 @@
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
-use std::time::Instant;
 
 use regex::Regex;
 
-use crate::error::{DiffSliceError, Result};
-use crate::oracle::{Diagnostic, Oracle, OracleOutcome, normalize_diag_path, snippet};
+use crate::error::Result;
+use crate::oracle::python::parse_python_diagnostics;
+use crate::oracle::typescript::parse_tsc_diagnostics;
+use crate::oracle::{
+    Diagnostic, Oracle, OracleContext, OracleOutcome, Severity, normalize_diag_path,
+    run_command_with_timeout, snippet, strip_ansi,
+};
 
-/// Universal `--verify-cmd` oracle that runs any user-supplied compiler/build/check command
-/// inside the isolated scratch worktree.
+/// Universal `--verify-cmd` / `[[oracles]]` oracle that runs any compiler/build/check command
+/// inside the isolated scratch worktree, automatically prepending venv `bin`/`Scripts` onto `PATH`
+/// and parsing TypeScript, Python, Rust/Cargo, Go, and generic diagnostics.
 pub struct CustomOracle {
     label: String,
     command: String,
+    cwd_rel: Option<String>,
 }
 
 impl CustomOracle {
-    pub fn new(label: impl Into<String>, command: String) -> Self {
+    pub fn new(label: impl Into<String>, command: String, cwd_rel: Option<String>) -> Self {
         Self {
             label: label.into(),
             command,
+            cwd_rel,
         }
     }
 }
@@ -30,38 +37,57 @@ impl Oracle for CustomOracle {
         format!("{}: `{}`", self.label, self.command)
     }
 
-    fn run(&self, worktree_root: &Path, root_venv: Option<&Path>) -> Result<OracleOutcome> {
-        let start = Instant::now();
+    fn run(&self, ctx: &OracleContext<'_>) -> Result<OracleOutcome> {
         let mut cmd = build_shell_command(&self.command);
+        let run_dir = match &self.cwd_rel {
+            Some(rel) => ctx.worktree_root.join(rel),
+            None => ctx.worktree_root.to_path_buf(),
+        };
+        cmd.current_dir(&run_dir)
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env("PYTHONPYCACHEPREFIX", ctx.pycache_dir);
 
-        cmd.current_dir(worktree_root)
-            .env("PYTHONDONTWRITEBYTECODE", "1");
-        if let Some(venv) = root_venv {
+        // Prepend resolved Python venv `bin` / `Scripts` onto PATH so `pytest`, `ty`, `mypy`, etc.
+        // resolve even in unactivated shells!
+        if let Some(venv) = ctx.root_venv {
             cmd.env("VIRTUAL_ENV", venv);
+            let bin_dir = if cfg!(windows) {
+                venv.join("Scripts")
+            } else {
+                venv.join("bin")
+            };
+            if bin_dir.is_dir() {
+                let mut paths = vec![bin_dir];
+                if let Some(existing) = std::env::var_os("PATH") {
+                    paths.extend(std::env::split_paths(&existing));
+                }
+                if let Ok(joined) = std::env::join_paths(paths) {
+                    cmd.env("PATH", joined);
+                }
+            }
         }
 
-        let out = cmd.output().map_err(|e| {
-            DiffSliceError::Oracle(format!(
-                "failed to execute custom verify command `{}`: {e}",
-                self.command
-            ))
-        })?;
+        // Reuse main repository `CARGO_TARGET_DIR` for Cargo commands unless user already set one.
+        if self.command.trim_start().starts_with("cargo ")
+            && std::env::var_os("CARGO_TARGET_DIR").is_none()
+            && ctx.repo_root.join("Cargo.toml").is_file()
+        {
+            cmd.env("CARGO_TARGET_DIR", ctx.repo_root.join("target"));
+        }
 
-        let duration_ms = start.elapsed().as_millis();
-        let combined = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let exit_code = out.status.code().unwrap_or(1);
+        let oracle_name = self.name();
+        let (exit_code, stdout, stderr, duration_ms) =
+            run_command_with_timeout(cmd, ctx.timeout_secs, &oracle_name)?;
+        let combined = strip_ansi(&format!("{stdout}\n{stderr}"));
+
         let diagnostics = if exit_code == 0 {
             Vec::new()
         } else {
-            parse_generic_diagnostics(&combined, worktree_root)
+            parse_multi_format_diagnostics(&combined, ctx.worktree_root, self.cwd_rel.as_deref())
         };
 
         Ok(OracleOutcome {
-            oracle_name: self.name(),
+            oracle_name,
             exit_code,
             diagnostics,
             duration_ms,
@@ -70,14 +96,114 @@ impl Oracle for CustomOracle {
     }
 }
 
-/// Extract generic `file:line(:col): message` diagnostics from Go, Rust, Python, GCC/Clang, or
-/// custom scripts so Move 2 (Push Consumer) works even with `--verify-cmd`.
-pub fn parse_generic_diagnostics(output: &str, worktree_root: &Path) -> Vec<Diagnostic> {
-    let generic_re =
-        Regex::new(r"^\s*(?:\./)?([A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+):(\d+)(?::(\d+))?:\s+(.+)$")
-            .expect("valid regex");
+/// Parse TypeScript (`file(line,col):` / Turbo prefixes), Python, Rust/Cargo (`--> file:line:col`),
+/// Go (`undefined: pkg.Sym`), and generic `file:line(:col): msg` diagnostics.
+pub fn parse_multi_format_diagnostics(
+    output: &str,
+    worktree_root: &Path,
+    cwd_rel: Option<&str>,
+) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    let mut seen_sigs = std::collections::HashSet::new();
+
+    let mut push_diag = |mut d: Diagnostic| {
+        if let Some(prefix) = cwd_rel
+            && let Some(ref mut f) = d.file
+            && !f.starts_with(prefix)
+            && !Path::new(f).is_absolute()
+        {
+            *f = format!("{}/{}", prefix.trim_end_matches('/'), f);
+            d.signature = format!(
+                "{}|{}|{}",
+                f,
+                d.code.as_deref().unwrap_or("custom"),
+                d.raw_line
+            );
+        }
+        if seen_sigs.insert(d.signature.clone()) {
+            diags.push(d);
+        }
+    };
+
+    for d in parse_tsc_diagnostics(output, worktree_root) {
+        push_diag(d);
+    }
+    for d in parse_python_diagnostics(output, worktree_root) {
+        push_diag(d);
+    }
+    for d in parse_cargo_diagnostics(output, worktree_root) {
+        push_diag(d);
+    }
+    for d in parse_generic_diagnostics(output, worktree_root) {
+        push_diag(d);
+    }
+
+    diags
+}
+
+/// Parse Rust `cargo check` / `rustc` multi-line blocks:
+/// `error[E0432]: unresolved import ...` followed by ` --> src/foo.rs:12:5`.
+pub fn parse_cargo_diagnostics(output: &str, worktree_root: &Path) -> Vec<Diagnostic> {
+    let err_re = Regex::new(r"^error(?:\[(E\d+)\])?:\s+(.+)$").expect("valid regex");
+    let arrow_re = Regex::new(r"^\s*-->\s+(.+?):(\d+):(\d+)\s*$").expect("valid regex");
     let sym_re = Regex::new(
-        r"(?:undefined|cannot find|not found|unresolved)[:\s]+[`']?([A-Za-z_][A-Za-z0-9_]*)[`']?",
+        r"(?:unresolved import|cannot find (?:value|type|function|struct|module)) [`']([^`']+)[`']",
+    )
+    .expect("valid regex");
+
+    let mut diags = Vec::new();
+    let lines: Vec<&str> = output.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if let Some(cap) = err_re.captures(trimmed) {
+            let code = cap.get(1).map(|m| m.as_str().to_string());
+            let msg = cap[2].trim().to_string();
+            // Skip Cargo summary lines like `error: could not compile ...`
+            if msg.starts_with("could not compile") || msg.starts_with("aborting due to") {
+                i += 1;
+                continue;
+            }
+            let mut file = None;
+            for lookahead in lines.iter().skip(i + 1).take(4) {
+                if let Some(acap) = arrow_re.captures(lookahead) {
+                    file = Some(normalize_diag_path(&acap[1], worktree_root));
+                    break;
+                }
+            }
+            let missing_symbol = sym_re
+                .captures(&msg)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().to_string());
+            let is_module_error = msg.contains("unresolved import") || msg.contains("module");
+            let signature = format!(
+                "{}|{}|{msg}",
+                file.as_deref().unwrap_or("<cargo>"),
+                code.as_deref().unwrap_or("rustc")
+            );
+            diags.push(Diagnostic {
+                file,
+                code,
+                severity: Severity::Error,
+                missing_symbol,
+                is_module_error,
+                signature,
+                raw_line: trimmed.to_string(),
+            });
+        }
+        i += 1;
+    }
+    diags
+}
+
+/// Extract generic `file:line(:col): message` diagnostics (Go, GCC/Clang, custom Node/Python scripts).
+pub fn parse_generic_diagnostics(output: &str, worktree_root: &Path) -> Vec<Diagnostic> {
+    let generic_re = Regex::new(
+        r"^\s*(?:[^:\s]+:[^:\s]+:\s+)?(?:\./)?([A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+):(\d+)(?::(\d+))?:\s+(.+)$",
+    )
+    .expect("valid regex");
+    let sym_re = Regex::new(
+        r"(?:undefined|cannot find|not found|unresolved)[:\s]+[`']?([A-Za-z_][A-Za-z0-9_.]*)[`']?",
     )
     .expect("valid regex");
 
@@ -87,15 +213,24 @@ pub fn parse_generic_diagnostics(output: &str, worktree_root: &Path) -> Vec<Diag
         if let Some(cap) = generic_re.captures(trimmed) {
             let file = normalize_diag_path(&cap[1], worktree_root);
             let msg = cap[4].trim().to_string();
-            let missing_symbol = sym_re
+            let raw_sym = sym_re
                 .captures(&msg)
                 .and_then(|c| c.get(1))
                 .map(|m| m.as_str().to_string());
+            let missing_symbol = raw_sym.map(|s| {
+                // For Go qualified symbols like `billing.ComputeTax`, keep leaf symbol name.
+                s.rsplit('.').next().unwrap_or(&s).to_string()
+            });
+            let is_module_error = msg.contains("cannot find package")
+                || msg.contains("no required module")
+                || msg.contains("cannot find module");
             let signature = format!("{file}|custom|{msg}");
             diags.push(Diagnostic {
                 file: Some(file),
                 code: None,
+                severity: Severity::Error,
                 missing_symbol,
+                is_module_error,
                 signature,
                 raw_line: trimmed.to_string(),
             });
@@ -118,4 +253,35 @@ fn build_shell_command(command: &str) -> Command {
     let mut c = Command::new("sh");
     c.args(["-c", command]);
     c
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_cargo_and_go_and_turbo_tsc_in_custom_oracle() {
+        let sample = "\
+\x1b[31merror[E0432]\x1b[0m: unresolved import `crate::billing`
+  --> src/api.rs:3:5
+@acme/web:typecheck: src/app.ts(10,4): error TS2304: Cannot find name 'Invoice'
+./internal/api/handler.go:18:12: undefined: billing.ComputeTax
+";
+        let clean = strip_ansi(sample);
+        let diags = parse_multi_format_diagnostics(&clean, Path::new("/repo"), None);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.file.as_deref() == Some("src/api.rs")
+                    && d.code.as_deref() == Some("E0432"))
+        );
+        assert!(diags.iter().any(|d| d.file.as_deref() == Some("src/app.ts")
+            && d.missing_symbol.as_deref() == Some("Invoice")));
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.file.as_deref() == Some("internal/api/handler.go")
+                    && d.missing_symbol.as_deref() == Some("ComputeTax"))
+        );
+    }
 }

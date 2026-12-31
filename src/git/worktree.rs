@@ -1,34 +1,67 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use tempfile::TempDir;
 
 use crate::error::{DiffSliceError, Result};
 use crate::git::GitRepo;
 use crate::git::synth::{FileSnapshot, PrefixState};
 
-/// Reusable ephemeral Git worktree for fast incremental compiler-oracle verification.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+pub fn install_ctrlc_handler() {
+    let _ = ctrlc::set_handler(|| {
+        INTERRUPTED.store(true, Ordering::SeqCst);
+    });
+}
+
+pub fn check_interrupted() -> Result<()> {
+    if INTERRUPTED.load(Ordering::SeqCst) {
+        return Err(DiffSliceError::Environment(
+            "interrupted by signal (Ctrl+C); scratch worktree cleaned up safely".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+enum BaseEntry {
+    Missing,
+    File { mode_exec: bool, bytes: Vec<u8> },
+    Symlink { target: PathBuf },
+}
+
+/// Reusable ephemeral Git worktree living in a unique OS temp directory OUTSIDE `<repo>/.git/`.
 ///
 /// Key safety properties:
-/// - Links `node_modules` using NTFS junctions on Windows (no admin/Developer Mode required)
-///   and symlinks on Unix.
-/// - Never symlinks Python `.venv` (avoids corrupting `pyvenv.cfg`); instead exposes the root
-///   `.venv` path for `VIRTUAL_ENV` / `--python` injection.
-/// - Always unlinks junctions/symlinks BEFORE removing the worktree directory on `Drop`.
+/// - Unique per-process directory prevents concurrent runs from clobbering each other and avoids
+///   `/.git/` ignore traps or ancestor-config leakage.
+/// - Links root & workspace `node_modules` (plus user-configured `link_paths`) via unprivileged
+///   NTFS junctions on Windows and symlinks on Unix, lazily linking newly created package dirs.
+/// - Never symlinks Python `.venv`; exposes resolved venv path for `VIRTUAL_ENV`/`PATH` injection
+///   and keeps `PYTHONPYCACHEPREFIX` outside the worktree.
+/// - Verifies every junction/symlink is unlinked BEFORE removing the worktree directory (aborting
+///   directory deletion if unlinking fails).
 pub struct ScratchWorktree {
     repo: GitRepo,
+    _container: TempDir,
     pub path: PathBuf,
-    linked_dirs: Vec<PathBuf>,
-    base_bytes: HashMap<String, Option<Vec<u8>>>,
+    pycache_dir: PathBuf,
+    extra_link_paths: Vec<String>,
+    candidate_nm_rel_paths: Vec<PathBuf>,
+    linked_dirs: BTreeSet<PathBuf>,
+    base_entries: HashMap<String, BaseEntry>,
     current_overlay: BTreeMap<String, FileSnapshot>,
 }
 
 impl ScratchWorktree {
-    pub fn create(repo: &GitRepo, base_commit: &str) -> Result<Self> {
-        let base_dir = repo.git_dir.join("diffslice");
-        std::fs::create_dir_all(&base_dir)?;
-
-        // Clean any stale worktree left behind by a previously killed run.
-        let wt_path = base_dir.join("worktree");
-        cleanup_existing_worktree(repo, &wt_path);
+    pub fn create(repo: &GitRepo, base_commit: &str, link_paths: &[String]) -> Result<Self> {
+        let container = tempfile::Builder::new().prefix("diffslice-wt-").tempdir()?;
+        let wt_path = container.path().join("worktree");
+        let pycache_dir = container.path().join("pycache");
+        std::fs::create_dir_all(&pycache_dir)?;
 
         let wt_str = wt_path.to_string_lossy().to_string();
         repo.git_stdout_text(&[
@@ -40,20 +73,38 @@ impl ScratchWorktree {
             base_commit,
         ])?;
 
-        let mut linked_dirs = Vec::new();
-        link_node_modules(&repo.root, &wt_path, &mut linked_dirs);
-
-        Ok(Self {
+        let candidate_nm_rel_paths = discover_node_modules_rel_paths(&repo.root);
+        let mut wt = Self {
             repo: repo.clone(),
+            _container: container,
             path: wt_path,
-            linked_dirs,
-            base_bytes: HashMap::new(),
+            pycache_dir,
+            extra_link_paths: link_paths.to_vec(),
+            candidate_nm_rel_paths,
+            linked_dirs: BTreeSet::new(),
+            base_entries: HashMap::new(),
             current_overlay: BTreeMap::new(),
-        })
+        };
+        wt.ensure_links();
+        Ok(wt)
     }
 
-    /// Detect a Python virtualenv in the main repository root (if any).
+    /// Directory outside the worktree root suitable for `PYTHONPYCACHEPREFIX`.
+    pub fn pycache_dir(&self) -> &Path {
+        &self.pycache_dir
+    }
+
+    /// Detect a Python virtualenv (respecting `$VIRTUAL_ENV`, `$UV_PROJECT_ENVIRONMENT`, and repo
+    /// `.venv` / `venv` directories).
     pub fn root_venv_dir(&self) -> Option<PathBuf> {
+        for env_key in ["VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT"] {
+            if let Ok(val) = std::env::var(env_key) {
+                let p = PathBuf::from(val.trim());
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+        }
         for candidate in [".venv", "venv"] {
             let p = self.repo.root.join(candidate);
             if p.is_dir() {
@@ -63,72 +114,191 @@ impl ScratchWorktree {
         None
     }
 
+    /// Remove untracked compiler build artifacts (e.g. `dist/`, `.tsbuildinfo`) generated by a
+    /// previous oracle run without touching active overlaid slice files or linked directories.
+    pub fn purge_generated_artifacts(&self) {
+        let linked_rel: Vec<String> = self
+            .linked_dirs
+            .iter()
+            .filter_map(|p| p.strip_prefix(&self.path).ok())
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect();
+
+        let mut cmd = Command::new("git");
+        cmd.current_dir(&self.path)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .args(["ls-files", "--others", "-z"]);
+        for l in &linked_rel {
+            cmd.arg(format!("--exclude=/{l}"));
+            cmd.arg(format!("--exclude=/{l}/"));
+        }
+
+        let Ok(out) = cmd.output() else {
+            return;
+        };
+        if !out.status.success() {
+            return;
+        }
+
+        for chunk in out.stdout.split(|&b| b == 0) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let Ok(rel) = std::str::from_utf8(chunk) else {
+                continue;
+            };
+            let norm = rel.replace('\\', "/");
+            if self.current_overlay.contains_key(&norm) {
+                continue;
+            }
+            if linked_rel
+                .iter()
+                .any(|l| norm == *l || norm.starts_with(&format!("{l}/")))
+            {
+                continue;
+            }
+            let abs = self.path.join(&norm);
+            let _ = remove_path_without_following(&abs);
+            prune_empty_parents(&abs, &self.path);
+        }
+    }
+
     /// Incrementally materialize `state` onto the scratch worktree, touching only files that
     /// changed relative to the previously materialized slice.
     pub fn materialize(&mut self, state: &PrefixState) -> Result<()> {
-        // 1. Revert any paths that were overlaid previously but are no longer in `state`.
+        // Pass 1: Revert paths no longer present in `state`, and apply all `Deleted` entries first
+        // (pruning newly emptied parent directories so directory-to-file replacements never EISDIR).
         let prev_keys: Vec<String> = self.current_overlay.keys().cloned().collect();
         for rel_path in prev_keys {
             if !state.files.contains_key(&rel_path) {
-                self.restore_base_file(&rel_path)?;
+                self.restore_base_entry(&rel_path)?;
                 self.current_overlay.remove(&rel_path);
             }
         }
 
-        // 2. Apply paths that are new or changed in `state`.
         for (rel_path, snapshot) in &state.files {
+            if !matches!(snapshot, FileSnapshot::Deleted) {
+                continue;
+            }
+            if self.current_overlay.get(rel_path) == Some(snapshot) {
+                continue;
+            }
+            self.snapshot_base_if_needed(rel_path)?;
+            let abs = self.path.join(rel_path);
+            remove_path_without_following(&abs)?;
+            prune_empty_parents(&abs, &self.path);
+            self.current_overlay
+                .insert(rel_path.clone(), snapshot.clone());
+        }
+
+        // Pass 2: Materialize `Present` entries (handling symlinks `120000` and `+x` `100755`).
+        for (rel_path, snapshot) in &state.files {
+            if matches!(snapshot, FileSnapshot::Deleted) {
+                continue;
+            }
             if self.current_overlay.get(rel_path) == Some(snapshot) {
                 continue;
             }
             self.snapshot_base_if_needed(rel_path)?;
             let abs = self.path.join(rel_path);
             match snapshot {
-                FileSnapshot::Present { bytes, .. } => {
+                FileSnapshot::Present { mode, bytes } => {
+                    // Never write through an existing symlink or collide with a directory.
+                    remove_path_without_following(&abs)?;
                     if let Some(parent) = abs.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
-                    std::fs::write(&abs, bytes)?;
-                }
-                FileSnapshot::Deleted => {
-                    if abs.exists() {
-                        std::fs::remove_file(&abs)?;
+                    if mode == "120000" {
+                        write_git_symlink(&abs, bytes)?;
+                    } else {
+                        std::fs::write(&abs, bytes)?;
+                        set_exec_bit_if_needed(&abs, mode == "100755");
                     }
                 }
+                FileSnapshot::Gitlink { .. } => {
+                    // Gitlink submodule directories are checked out by git; keep placeholder dir.
+                    if !abs.exists() {
+                        let _ = std::fs::create_dir_all(&abs);
+                    }
+                }
+                FileSnapshot::Deleted => {}
             }
             self.current_overlay
                 .insert(rel_path.clone(), snapshot.clone());
         }
 
+        // Lazily link workspace `node_modules` / `link_paths` for any newly materialized dirs.
+        self.ensure_links();
         Ok(())
+    }
+
+    fn ensure_links(&mut self) {
+        let mut candidates = self.candidate_nm_rel_paths.clone();
+        for extra in &self.extra_link_paths {
+            let trimmed = extra
+                .trim()
+                .trim_start_matches("./")
+                .trim_start_matches('/');
+            if !trimmed.is_empty() {
+                candidates.push(PathBuf::from(trimmed));
+            }
+        }
+
+        for rel in candidates {
+            let src = self.repo.root.join(&rel);
+            let dst = self.path.join(&rel);
+            if self.linked_dirs.contains(&dst) || dst.exists() || !src.exists() {
+                continue;
+            }
+            if let Some(parent) = dst.parent()
+                && !parent.exists()
+            {
+                continue;
+            }
+            if src.is_dir() && create_dir_link(&src, &dst).is_ok() {
+                self.linked_dirs.insert(dst);
+            }
+        }
     }
 
     fn snapshot_base_if_needed(&mut self, rel_path: &str) -> Result<()> {
-        if self.base_bytes.contains_key(rel_path) {
+        if self.base_entries.contains_key(rel_path) {
             return Ok(());
         }
         let abs = self.path.join(rel_path);
-        let original = if abs.is_file() {
-            Some(std::fs::read(&abs)?)
-        } else {
-            None
+        let entry = match std::fs::symlink_metadata(&abs) {
+            Ok(meta) if meta.file_type().is_symlink() => BaseEntry::Symlink {
+                target: std::fs::read_link(&abs)?,
+            },
+            Ok(meta) if meta.is_file() => BaseEntry::File {
+                mode_exec: is_exec_file(&meta),
+                bytes: std::fs::read(&abs)?,
+            },
+            _ => BaseEntry::Missing,
         };
-        self.base_bytes.insert(rel_path.to_string(), original);
+        self.base_entries.insert(rel_path.to_string(), entry);
         Ok(())
     }
 
-    fn restore_base_file(&self, rel_path: &str) -> Result<()> {
+    fn restore_base_entry(&self, rel_path: &str) -> Result<()> {
         let abs = self.path.join(rel_path);
-        match self.base_bytes.get(rel_path) {
-            Some(Some(bytes)) => {
+        remove_path_without_following(&abs)?;
+        match self.base_entries.get(rel_path) {
+            Some(BaseEntry::File { mode_exec, bytes }) => {
                 if let Some(parent) = abs.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
                 std::fs::write(&abs, bytes)?;
+                set_exec_bit_if_needed(&abs, *mode_exec);
             }
-            Some(None) | None => {
-                if abs.exists() {
-                    std::fs::remove_file(&abs)?;
+            Some(BaseEntry::Symlink { target }) => {
+                if let Some(parent) = abs.parent() {
+                    std::fs::create_dir_all(parent)?;
                 }
+                write_git_symlink(&abs, target.to_string_lossy().as_bytes())?;
+            }
+            Some(BaseEntry::Missing) | None => {
+                prune_empty_parents(&abs, &self.path);
             }
         }
         Ok(())
@@ -140,11 +310,31 @@ impl ScratchWorktree {
     }
 
     fn cleanup_inner(&mut self) {
-        // CRITICAL: Always remove directory links/junctions BEFORE deleting the worktree!
-        for link in self.linked_dirs.drain(..) {
-            remove_dir_link(&link);
+        // CRITICAL: Unlink EVERY junction/symlink first and verify removal BEFORE letting git or
+        // `TempDir` delete the worktree directory!
+        let mut all_unlinked = true;
+        let links: Vec<PathBuf> = std::mem::take(&mut self.linked_dirs).into_iter().collect();
+        for link in links {
+            if !remove_dir_link_checked(&link) {
+                all_unlinked = false;
+                eprintln!(
+                    "warning: failed to unlink scratch directory link {}; skipping worktree removal to protect source dependencies",
+                    link.display()
+                );
+            }
         }
-        cleanup_existing_worktree(&self.repo, &self.path);
+
+        if !all_unlinked {
+            return;
+        }
+
+        if self.path.exists() {
+            let wt_str = self.path.to_string_lossy().to_string();
+            let _ = self.repo.git(&["worktree", "remove", "--force", &wt_str]);
+            if self.path.exists() {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+        }
     }
 }
 
@@ -154,33 +344,124 @@ impl Drop for ScratchWorktree {
     }
 }
 
-fn link_node_modules(repo_root: &Path, wt_root: &Path, linked_dirs: &mut Vec<PathBuf>) {
-    let root_nm = repo_root.join("node_modules");
-    let wt_nm = wt_root.join("node_modules");
-    if root_nm.is_dir() && !wt_nm.exists() && create_dir_link(&root_nm, &wt_nm).is_ok() {
-        linked_dirs.push(wt_nm);
-    }
+/// Discover root and workspace `node_modules` directories up to 3 levels deep without descending
+/// into `node_modules`, `.git`, `target`, or `.venv`.
+fn discover_node_modules_rel_paths(repo_root: &Path) -> Vec<PathBuf> {
+    let mut found = BTreeSet::new();
+    walk_for_node_modules(repo_root, repo_root, 0, 3, &mut found);
+    found.into_iter().collect()
+}
 
-    // Also link common monorepo package node_modules directories if present.
-    for container in ["packages", "apps"] {
-        let dir = repo_root.join(container);
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let pkg_nm = entry.path().join("node_modules");
-                if pkg_nm.is_dir()
-                    && let Ok(rel) = pkg_nm.strip_prefix(repo_root)
-                {
-                    let target = wt_root.join(rel);
-                    if !target.exists()
-                        && target.parent().is_some_and(|p| p.exists())
-                        && create_dir_link(&pkg_nm, &target).is_ok()
-                    {
-                        linked_dirs.push(target);
-                    }
-                }
+fn walk_for_node_modules(
+    repo_root: &Path,
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    out: &mut BTreeSet<PathBuf>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let path = entry.path();
+        if name_str == "node_modules" && path.is_dir() {
+            if let Ok(rel) = path.strip_prefix(repo_root) {
+                out.insert(rel.to_path_buf());
             }
+            continue;
+        }
+        if depth < max_depth
+            && !matches!(
+                name_str.as_ref(),
+                ".git" | "target" | ".venv" | "venv" | "dist" | "build" | ".next" | ".turbo"
+            )
+            && path.is_dir()
+            && !std::fs::symlink_metadata(&path)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+        {
+            walk_for_node_modules(repo_root, &path, depth + 1, max_depth, out);
         }
     }
+}
+
+fn remove_path_without_following(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                // On Windows a directory symlink may need `remove_dir`; try `remove_file` then `remove_dir`.
+                if std::fs::remove_file(path).is_err() {
+                    let _ = std::fs::remove_dir(path);
+                }
+            } else if meta.is_dir() {
+                std::fs::remove_dir_all(path)?;
+            } else {
+                std::fs::remove_file(path)?;
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(DiffSliceError::Io(e)),
+    }
+}
+
+fn prune_empty_parents(path: &Path, stop_at: &Path) {
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir == stop_at || !dir.starts_with(stop_at) {
+            break;
+        }
+        if std::fs::remove_dir(dir).is_err() {
+            break;
+        }
+        cur = dir.parent();
+    }
+}
+
+#[cfg(unix)]
+fn write_git_symlink(abs: &Path, target_bytes: &[u8]) -> Result<()> {
+    let target = String::from_utf8_lossy(target_bytes);
+    std::os::unix::fs::symlink(target.as_ref(), abs)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_git_symlink(abs: &Path, target_bytes: &[u8]) -> Result<()> {
+    // Windows without Developer Mode cannot create unprivileged file symlinks; store target text
+    // as Git does when `core.symlinks = false`.
+    std::fs::write(abs, target_bytes)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_exec_bit_if_needed(abs: &Path, exec: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = std::fs::metadata(abs) {
+        let mut perms = meta.permissions();
+        let mode = if exec {
+            perms.mode() | 0o111
+        } else {
+            perms.mode() & !0o111
+        };
+        perms.set_mode(mode);
+        let _ = std::fs::set_permissions(abs, perms);
+    }
+}
+
+#[cfg(not(unix))]
+fn set_exec_bit_if_needed(_abs: &Path, _exec: bool) {}
+
+#[cfg(unix)]
+fn is_exec_file(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_exec_file(_meta: &std::fs::Metadata) -> bool {
+    false
 }
 
 #[cfg(windows)]
@@ -200,38 +481,20 @@ fn create_dir_link(original: &Path, link: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn remove_dir_link(link: &Path) {
-    if junction::exists(link).unwrap_or(false) {
-        let _ = junction::delete(link);
+fn remove_dir_link_checked(link: &Path) -> bool {
+    if junction::exists(link).unwrap_or(false) && junction::delete(link).is_err() {
+        return false;
     }
-    if link.exists() {
-        let _ = std::fs::remove_dir(link);
+    if link.exists() && std::fs::remove_dir(link).is_err() {
+        return false;
     }
+    !link.exists()
 }
 
 #[cfg(unix)]
-fn remove_dir_link(link: &Path) {
-    let _ = std::fs::remove_file(link);
-}
-
-fn cleanup_existing_worktree(repo: &GitRepo, wt_path: &Path) {
-    if wt_path.exists() {
-        // Safely unlink any lingering root/package node_modules links before worktree removal.
-        remove_dir_link(&wt_path.join("node_modules"));
-        for container in ["packages", "apps"] {
-            let dir = wt_path.join(container);
-            if let Ok(entries) = std::fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    remove_dir_link(&entry.path().join("node_modules"));
-                }
-            }
-        }
-
-        let wt_str = wt_path.to_string_lossy().to_string();
-        let _ = repo.git(&["worktree", "remove", "--force", &wt_str]);
-        if wt_path.exists() {
-            let _ = std::fs::remove_dir_all(wt_path);
-        }
+fn remove_dir_link_checked(link: &Path) -> bool {
+    if std::fs::symlink_metadata(link).is_err() {
+        return true;
     }
-    let _ = repo.git(&["worktree", "prune"]);
+    std::fs::remove_file(link).is_ok()
 }

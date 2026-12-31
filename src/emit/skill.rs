@@ -1,63 +1,149 @@
 use std::path::{Path, PathBuf};
 
-use crate::error::Result;
+use crate::error::{DiffSliceError, Result};
 
 const SKILL_CONTENT: &str = r#"---
 name: diffslice
-description: Split large AI-generated diffs or branches into compiling, lossless Git or gh-stack PR layers using deterministic AST + compiler-oracle verification (zero LLM tokens).
+description: Split large AI-generated PRs, branches, or working-tree diffs into smaller compiling, lossless Git, GitHub (`gh stack`), or GitLab (`glab`) PR stacks using deterministic pure-Rust AST + compiler-oracle verification (zero LLM tokens). Use when asked to "split PR", "break up large diff", "stack changes", "create stacked PRs", or clean up a multi-file branch before review.
 ---
 
-# DiffSlice Workflow
+# DiffSlice Operational Agent Runbook
 
-Use `diffslice` whenever a feature branch or uncommitted AI change exceeds ~300 lines across multiple files and should be reviewed as a clean stack of smaller compiling PRs.
+`diffslice` deterministically splits large diffs into compiling, byte-for-byte lossless (`tree(Slice_N) == tree(target)`) Git stacks with zero LLM calls.
 
-## Commands
+## When NOT to Use
+- Small, single-concern diffs (< ~150 LOC) or changes already structured into clean atomic commits.
+- Purely binary/asset updates or single-file rewrites where splitting adds review overhead.
 
-1. **Preview a compiler-verified split plan (read-only):**
-   ```bash
-   diffslice plan main..HEAD --max-loc 300 --json
-   ```
-   For uncommitted changes in the working tree:
-   ```bash
-   diffslice plan --uncommitted --json
-   ```
+## Mandatory Safety & Security Rules
+1. **Prerequisite Check:** Verify `diffslice --version` is installed before running commands. Do not silently install binaries without user permission.
+2. **Untrusted Repository Check:** Because compiler oracles and `.diffslice.toml` (`verify_cmd` / `[[oracles]]`) execute local shell commands, inspect `.diffslice.toml` first in unfamiliar repositories (or run with `--no-verify` for read-only static inspection).
+3. **Two-Step Human Approval Gate:** ALWAYS run read-only `diffslice plan ... --json` first. Present the slice table, oracle verification status, warnings, and exact proposed branch names to the user and **wait for explicit approval** before running `apply`, `git push`, or `--submit` / `--open`.
+4. **Never Silently Bypass Verification:** NEVER append `--no-verify` to make a failing command exit 0 unless the user explicitly asks for a static unverified split.
+5. **Never Clobber Active or Existing Branches:** Detect the real base branch (`git symbolic-ref --short refs/remotes/origin/HEAD` or ask the user) instead of blindly assuming `main`. Always pick a task-specific prefix (`--prefix slice/<topic>`, NOT a reused `slice/feature`), never pass `--force` without asking, and never target the currently checked-out branch.
+6. **Untracked-File Guardrail for `--uncommitted`:** Run `git status --short` BEFORE using `--uncommitted`. If untracked scratch files, logs, or `.env` files exist, pass `--no-untracked`, `--staged`, or `--exclude <path>` so secrets never leak into commits. Never run `git reset --hard` on the user's working tree after slicing.
 
-2. **Materialize local stacked Git branches (default, works everywhere):**
-   ```bash
-   diffslice apply main..HEAD --emit git-stack --prefix slice/feature
-   ```
+## Standard Workflow
 
-3. **Materialize atomic compiling commits on a single branch (fork PRs):**
-   ```bash
-   diffslice apply main..HEAD --emit commits --branch feat/clean-stack
-   ```
+### Step 1 — Plan & Inspect JSON Output (Read-Only)
+```bash
+# Committed feature branch (always pass --json so you can verify fields programmatically)
+diffslice plan <base>..HEAD --max-loc 300 --json
 
-4. **Materialize and register a native GitHub stack (`gh stack`):**
-   ```bash
-   diffslice apply main..HEAD --emit gh-stack --prefix slice/feature
-   ```
+# Uncommitted working-tree edits (after checking `git status --short`)
+diffslice plan --uncommitted --no-untracked --json
+# Or only staged changes:
+diffslice plan --staged --json
+```
 
-## Guarantees
-- Zero LLM calls: 100% deterministic pure-Rust AST & module graph analysis.
-- Every intermediate slice is verified against the project's compiler/type-checker (`tsc`, `ty`, `ruff`, `pyright`, `go build`, or custom `--verify-cmd`).
-- Lossless invariant: final slice Git tree SHA is strictly proved equal to target `HEAD`.
+**Mandatory JSON Checks Before Presenting the Plan:**
+- `report.oracles_used` & `report.oracle_runs`: **NEVER claim slices are compiler-verified if `oracles_used` is empty (`STATIC`) or `oracle_runs == 0`**, or if `report.notes` warns about `ruff`-only fallback. Discover the repo's real check command and re-run with `--verify-cmd`.
+- `report.slices[].verified` & `report.lossless_verified`: Confirm every slice is `true`.
+- `report.slices.len()`: If the diff collapsed to `1` slice, inspect `report.events` (cycles, missing oracle parser, tight dependency coupling) and explain why instead of silently emitting a 1-slice stack.
+- `range.dirty_warning`, `range.untracked_included`, and `report.notes`: Surface every warning to the user.
+
+### Language & Monorepo Oracle Recipes
+- **TypeScript / Turborepo Monorepo:** Run codegen (`prisma generate`, `graphql-codegen`) first if required; if root `tsconfig.json` is absent or uses custom scripts, pass `--verify-cmd "pnpm turbo typecheck"` (or configure `link_paths` in `.diffslice.toml`).
+- **Python (FastAPI / Django / `uv`):** Prefer `ty`, `pyright`, or `mypy`. Add `--python-extra-cmd "pytest --collect-only"` (or `--verify-cmd "uv run ty check && uv run pytest --collect-only"`) to validate imports and fixtures. If Alembic/Django/SQL migrations are present, verify in the plan that migrations land before ORM models/queries and `down_revision` chains are intact.
+- **Go:** Default oracle runs `go test -run=^$ ./...` (compiles both packages and `*_test.go`). For custom builds or tags, pass `--verify-cmd "go test -tags=... -run=^$ ./..."`.
+- **Rust:** Pass `--verify-cmd "cargo check --all-targets"`.
+
+### Step 2 — Optional Plan-Edit-Apply & Materialization (After User Approval)
+To save time on slow compilers or customize commit titles/bodies cleanly, save and apply a plan:
+```bash
+diffslice plan <base>..HEAD --save-plan /tmp/diffslice-plan.json --json
+# (Optionally edit `custom_title` / `custom_body` in the JSON file to match repo conventions)
+diffslice apply --from-plan /tmp/diffslice-plan.json --emit git-stack --prefix slice/<topic> --json
+```
+
+Choose the right `--emit` backend:
+- **Default / Offline / Any Forge:** `--emit git-stack --prefix slice/<topic>`
+- **External Fork PRs (`origin != upstream`):** `--emit commits --branch feat/<topic>-clean` (avoids `github/gh-stack#46`)
+- **Same-Repo GitHub Teams (`gh stack`):** `--emit gh-stack --prefix slice/<topic>` (only add `--submit` / `--open` with explicit user consent)
+- **GitLab Teams (`glab`):** `--emit glab-stack --prefix slice/<topic>` (only add `--submit` with explicit user consent; defaults to `--draft`)
+
+### Step 3 — Post-Apply Verification & Undo
+- Validate any existing stack before pushing (or in CI):
+  ```bash
+  diffslice verify <base> <branch-1> <branch-2> ... --json
+  ```
+- Undo the last `diffslice apply` atomically if needed:
+  ```bash
+  diffslice undo
+  ```
+- **Commit / PR Polish:** `diffslice` defaults to Conventional Commits (`--commit-style conventional`). Embed `emit.stack_markdown` into PR/MR descriptions, and if the repo requires GPG signing or DCO, `diffslice` honors `commit.gpgsign` and supports `--signoff` / `--gpg-sign`.
+
+## Deterministic Exit Codes & Recovery Playbook
+- `0` — Success.
+- `2` — Oracle failure or empty diff: fix target compilation errors first (check `range.dirty_warning` if empty diff). Never silently add `--no-verify`.
+- `3` — Lossless tree SHA mismatch (`tree(Slice_N) != tree(target)`): **HARD STOP immediately** and report the bug. Never force-emit.
+- `4` — Git, environment, branch-collision, or config error: inspect JSON `error.message`; check checked-out branches, `.diffslice.toml`, or missing CLI tools (`gh`, `glab`, `git`).
 "#;
 
+pub fn validate_skill_target(target: &str) -> Result<String> {
+    let trimmed = target.trim().to_ascii_lowercase();
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(DiffSliceError::Config(format!(
+            "invalid `--target` value `{target}`: only ASCII letters, digits, `-`, and `_` are allowed"
+        )));
+    }
+    Ok(trimmed)
+}
+
+pub fn skill_markdown() -> &'static str {
+    SKILL_CONTENT
+}
+
 /// Install ready-to-use agent skill definitions for Claude Code and/or Codex CLI.
-pub fn write_agent_skills(repo_root: &Path, targets: &[String]) -> Result<Vec<PathBuf>> {
-    let mut written = Vec::new();
-    for target in targets {
-        let rel = match target.trim().to_ascii_lowercase().as_str() {
+pub fn write_agent_skills(
+    repo_root: &Path,
+    targets: &[String],
+    force: bool,
+    global: bool,
+) -> Result<Vec<PathBuf>> {
+    let base_root = if global {
+        user_home_dir().ok_or_else(|| {
+            DiffSliceError::Environment(
+                "could not resolve user home directory for `--global`".to_string(),
+            )
+        })?
+    } else {
+        repo_root.to_path_buf()
+    };
+
+    let mut destinations = Vec::new();
+    for raw_target in targets {
+        let target = validate_skill_target(raw_target)?;
+        let rel = match target.as_str() {
             "claude" | "claude-code" => PathBuf::from(".claude/skills/diffslice/SKILL.md"),
             "codex" | "agents" => PathBuf::from(".agents/skills/diffslice/SKILL.md"),
             other => PathBuf::from(format!(".{other}/skills/diffslice/SKILL.md")),
         };
-        let abs = repo_root.join(rel);
+        let abs = base_root.join(rel);
+        if abs.exists() && !force {
+            return Err(DiffSliceError::Config(format!(
+                "refusing to overwrite existing skill file `{}` (pass `--force` to overwrite or `--print` to preview)",
+                abs.display()
+            )));
+        }
+        destinations.push(abs);
+    }
+
+    for abs in &destinations {
         if let Some(parent) = abs.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&abs, SKILL_CONTENT)?;
-        written.push(abs);
+        std::fs::write(abs, SKILL_CONTENT)?;
     }
-    Ok(written)
+    Ok(destinations)
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
 }

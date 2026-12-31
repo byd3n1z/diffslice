@@ -1,7 +1,7 @@
 use std::process::Command;
 
 use crate::emit::git_stack::emit_git_stack;
-use crate::emit::{EmitMode, EmitResult};
+use crate::emit::{EmitMode, EmitOptions, EmitResult, shell_quote, strip_remote_prefix};
 use crate::error::{DiffSliceError, Result};
 use crate::git::{GitRepo, ResolvedRange};
 use crate::oracle::executable_exists;
@@ -10,19 +10,38 @@ use crate::planner::partition::PlannedSlice;
 /// Emit chained local branches and wire them into GitHub's native `gh stack` CLI.
 ///
 /// Safety guards:
-/// - Warns if the repo looks like a fork (`github/gh-stack#46` cross-fork limitation).
-/// - Never pushes or opens remote PRs unless `--submit` is explicitly passed.
-/// - Defaults `--submit` to Draft PRs (`gh stack submit --auto`) unless `--open` is also set.
+/// - Verifies `gh` and `gh stack` prerequisites BEFORE mutating local Git refs (unless `--dry-run`).
+/// - Warns if the repo appears to be a fork (`github/gh-stack#46` cross-fork limitation).
+/// - Fails with non-zero exit code if `gh stack init` or `gh stack submit` fails.
+/// - Never pushes or opens remote PRs unless `--submit` is explicitly passed; defaults `--submit`
+///   to Draft PRs (`gh stack submit --auto`) unless `--open` is also set.
 pub fn emit_gh_stack(
     repo: &GitRepo,
     range: &ResolvedRange,
     slices: &[PlannedSlice],
-    prefix: &str,
-    dry_run: bool,
-    submit: bool,
-    open_ready: bool,
+    opts: &EmitOptions,
 ) -> Result<EmitResult> {
-    let mut res = emit_git_stack(repo, range, slices, prefix, dry_run, EmitMode::GhStack)?;
+    if !opts.dry_run {
+        if !executable_exists("gh") {
+            return Err(DiffSliceError::Environment(
+                "`gh` CLI was not found on PATH. Install GitHub CLI >= 2.90 and `gh extension install github/gh-stack`, or use `--emit git-stack`."
+                    .to_string(),
+            ));
+        }
+        let probe = Command::new("gh")
+            .current_dir(&repo.root)
+            .args(["stack", "--help"])
+            .output();
+        let has_gh_stack = probe.map(|o| o.status.success()).unwrap_or(false);
+        if !has_gh_stack {
+            return Err(DiffSliceError::Environment(
+                "`gh stack` extension is not installed. Run `gh extension install github/gh-stack` first, or use `--emit git-stack`."
+                    .to_string(),
+            ));
+        }
+    }
+
+    let mut res = emit_git_stack(repo, range, slices, opts, EmitMode::GhStack)?;
 
     if repo.looks_like_fork() {
         res.warnings.push(
@@ -32,11 +51,18 @@ pub fn emit_gh_stack(
     }
 
     let branches: Vec<String> = res.layers.iter().filter_map(|l| l.branch.clone()).collect();
+    let quoted_branches: Vec<String> = branches.iter().map(|b| shell_quote(b)).collect();
+    let clean_base = strip_remote_prefix(&range.base_label);
 
-    if dry_run {
+    if opts.dry_run {
         res.next_steps = vec![
-            format!("gh stack init {}", branches.join(" ")),
-            if open_ready {
+            format!("gh stack init {}", quoted_branches.join(" ")),
+            format!(
+                "gh stack link --base {} {}",
+                shell_quote(&clean_base),
+                quoted_branches.join(" ")
+            ),
+            if opts.open_ready {
                 "gh stack submit --auto --open".to_string()
             } else {
                 "gh stack submit --auto".to_string()
@@ -45,37 +71,6 @@ pub fn emit_gh_stack(
         return Ok(res);
     }
 
-    if !executable_exists("gh") {
-        res.warnings.push(
-            "`gh` CLI was not found on PATH. Local chained branches were created; install GitHub CLI >= 2.90 and `gh extension install github/gh-stack` to register the stack."
-                .to_string(),
-        );
-        res.next_steps = vec![
-            format!("gh stack init {}", branches.join(" ")),
-            "gh stack submit --auto".to_string(),
-        ];
-        return Ok(res);
-    }
-
-    // Check if `gh stack` subcommand is installed.
-    let probe = Command::new("gh")
-        .current_dir(&repo.root)
-        .args(["stack", "--help"])
-        .output();
-    let has_gh_stack = probe.map(|o| o.status.success()).unwrap_or(false);
-    if !has_gh_stack {
-        res.warnings.push(
-            "`gh stack` extension is not installed. Local branches were created; run `gh extension install github/gh-stack` then initialize the stack."
-                .to_string(),
-        );
-        res.next_steps = vec![
-            "gh extension install github/gh-stack".to_string(),
-            format!("gh stack init {}", branches.join(" ")),
-        ];
-        return Ok(res);
-    }
-
-    // Register branches bottom-to-top using `gh stack init <branches...>`.
     let mut init_args = vec!["stack", "init"];
     for b in &branches {
         init_args.push(b.as_str());
@@ -90,21 +85,17 @@ pub fn emit_gh_stack(
 
     if !init_out.status.success() {
         let stderr = String::from_utf8_lossy(&init_out.stderr);
-        res.warnings.push(format!(
-            "`gh stack init` returned non-zero (local branches are intact): {}",
+        return Err(DiffSliceError::Environment(format!(
+            "`gh stack init` failed (local branches were created; run `diffslice undo` to revert or link manually with `gh stack link --base {} {}`): {}",
+            shell_quote(&clean_base),
+            quoted_branches.join(" "),
             stderr.trim()
-        ));
-        res.next_steps = vec![format!(
-            "Fallback: gh stack link --base {} {}",
-            range.base_label,
-            branches.join(" ")
-        )];
-        return Ok(res);
+        )));
     }
 
-    if submit {
+    if opts.submit {
         let mut submit_args = vec!["stack", "submit", "--auto"];
-        if open_ready {
+        if opts.open_ready {
             submit_args.push("--open");
         }
         let sub_out = Command::new("gh")

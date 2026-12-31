@@ -1,8 +1,31 @@
 use std::path::Path;
 
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DiffSliceError, Result};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CommitStyle {
+    /// Conventional Commits subjects (`feat(billing): ...`, `test(billing): ...`, `chore(config): ...`).
+    #[default]
+    Conventional,
+    /// Legacy numbered slice subjects (`slice(1/5): 01-config`).
+    Slice,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfiguredOracle {
+    pub name: String,
+    pub cmd: String,
+    /// Optional repo-relative working directory (e.g. `services/api`).
+    pub cwd: Option<String>,
+    /// Optional language filter (e.g. `["python"]`, `["typescript"]`, `["go"]`).
+    pub languages: Option<Vec<String>>,
+    /// Optional path prefix filter (e.g. `["services/api/"]`); oracle runs only if matching paths changed.
+    pub path_prefixes: Option<Vec<String>>,
+}
 
 /// Repository-level `.diffslice.toml` configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -16,14 +39,34 @@ pub struct RepoConfig {
     pub verify_cmd: Option<String>,
     /// Keep test files colocated with the source slice they test instead of final test layer.
     pub colocate_tests: Option<bool>,
-    /// Default branch prefix for `--emit git-stack` / `gh-stack`.
+    /// Default branch prefix for `--emit git-stack` / `gh-stack` / `glab-stack`.
     pub branch_prefix: Option<String>,
     /// Additional verification command for Python (e.g., `pytest --collect-only`).
     pub python_extra_cmd: Option<String>,
+    /// Preferred Python static checker (`ty`, `pyright`, `basedpyright`, `mypy`, `ruff`).
+    pub python_checker: Option<String>,
+    /// Extra Python import root directories (e.g. `["services/billing/src"]`).
+    pub python_roots: Option<Vec<String>>,
+    /// Extra repo-relative gitignored paths to link into the scratch worktree (e.g. `.next/types`, Prisma client).
+    pub link_paths: Option<Vec<String>>,
+    /// File name/suffix patterns excluded from `max_loc` and layer churn weighting (e.g. lockfiles, generated code).
+    pub exclude_from_loc: Option<Vec<String>>,
     /// Disable automatic oracle verification unless explicitly enabled.
     pub no_verify: Option<bool>,
     /// Maximum oracle convergence moves per failing slice before coalescing.
     pub max_moves_per_slice: Option<usize>,
+    /// Timeout in seconds per individual oracle invocation (0 = disabled, default: 120).
+    pub oracle_timeout_secs: Option<u64>,
+    /// Commit message style (`conventional` or `slice`).
+    pub commit_style: Option<CommitStyle>,
+    /// Optional prefix prepended to every commit/PR title (e.g. `[PROJ-123]`).
+    pub title_prefix: Option<String>,
+    /// Append `Signed-off-by` trailer to emitted commits.
+    pub signoff: Option<bool>,
+    /// Override GPG/SSH commit signing (`None` respects `git config commit.gpgsign`).
+    pub gpg_sign: Option<bool>,
+    /// Structured per-service/per-language oracle definitions for monorepos.
+    pub oracles: Option<Vec<ConfiguredOracle>>,
 }
 
 /// Resolved runtime settings after merging `.diffslice.toml` and CLI flags.
@@ -35,8 +78,36 @@ pub struct RuntimeConfig {
     pub colocate_tests: bool,
     pub branch_prefix: String,
     pub python_extra_cmd: Option<String>,
+    pub python_checker: Option<String>,
+    pub python_roots: Vec<String>,
+    pub link_paths: Vec<String>,
+    pub exclude_from_loc: Vec<String>,
     pub no_verify: bool,
     pub max_moves_per_slice: usize,
+    pub oracle_timeout_secs: u64,
+    pub commit_style: CommitStyle,
+    pub title_prefix: Option<String>,
+    pub signoff: bool,
+    pub gpg_sign: Option<bool>,
+    pub trailers: Vec<String>,
+    pub verbose: bool,
+    pub oracles: Vec<ConfiguredOracle>,
+}
+
+pub fn default_exclude_from_loc() -> Vec<String> {
+    vec![
+        "package-lock.json".to_string(),
+        "pnpm-lock.yaml".to_string(),
+        "yarn.lock".to_string(),
+        "bun.lock".to_string(),
+        "bun.lockb".to_string(),
+        "uv.lock".to_string(),
+        "poetry.lock".to_string(),
+        "Cargo.lock".to_string(),
+        "go.sum".to_string(),
+        ".pb.go".to_string(),
+        "_gen.go".to_string(),
+    ]
 }
 
 impl Default for RuntimeConfig {
@@ -48,8 +119,20 @@ impl Default for RuntimeConfig {
             colocate_tests: false,
             branch_prefix: "slice".to_string(),
             python_extra_cmd: None,
+            python_checker: None,
+            python_roots: Vec::new(),
+            link_paths: Vec::new(),
+            exclude_from_loc: default_exclude_from_loc(),
             no_verify: false,
             max_moves_per_slice: 3,
+            oracle_timeout_secs: 120,
+            commit_style: CommitStyle::Conventional,
+            title_prefix: None,
+            signoff: false,
+            gpg_sign: None,
+            trailers: Vec::new(),
+            verbose: false,
+            oracles: Vec::new(),
         }
     }
 }
@@ -75,10 +158,41 @@ impl RepoConfig {
             colocate_tests: self.colocate_tests.unwrap_or(defaults.colocate_tests),
             branch_prefix: self.branch_prefix.unwrap_or(defaults.branch_prefix),
             python_extra_cmd: self.python_extra_cmd,
+            python_checker: self.python_checker,
+            python_roots: self.python_roots.unwrap_or_default(),
+            link_paths: self.link_paths.unwrap_or_default(),
+            exclude_from_loc: self.exclude_from_loc.unwrap_or(defaults.exclude_from_loc),
             no_verify: self.no_verify.unwrap_or(defaults.no_verify),
             max_moves_per_slice: self
                 .max_moves_per_slice
                 .unwrap_or(defaults.max_moves_per_slice),
+            oracle_timeout_secs: self
+                .oracle_timeout_secs
+                .unwrap_or(defaults.oracle_timeout_secs),
+            commit_style: self.commit_style.unwrap_or(defaults.commit_style),
+            title_prefix: self.title_prefix,
+            signoff: self.signoff.unwrap_or(defaults.signoff),
+            gpg_sign: self.gpg_sign,
+            trailers: Vec::new(),
+            verbose: false,
+            oracles: self.oracles.unwrap_or_default(),
         }
     }
+}
+
+pub fn path_excluded_from_loc(path: &str, patterns: &[String]) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let file_name = Path::new(&lower)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    patterns.iter().any(|pat| {
+        let p = pat.to_ascii_lowercase();
+        let trimmed = p.trim_start_matches('*');
+        if p.starts_with('*') {
+            lower.ends_with(trimmed) || file_name.ends_with(trimmed)
+        } else {
+            file_name == p || lower.ends_with(&format!("/{p}")) || lower == p
+        }
+    })
 }

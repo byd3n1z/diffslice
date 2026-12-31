@@ -1,21 +1,25 @@
-use crate::emit::{EmitMode, EmitResult, EmittedLayer, build_commit_message, build_stack_markdown};
+use crate::emit::{
+    EmitMode, EmitOptions, EmitResult, EmittedLayer, build_commit_message, build_stack_markdown,
+    prepare_ref_updates, save_undo_manifest, shell_quote,
+};
 use crate::error::{DiffSliceError, Result};
 use crate::git::{GitRepo, ResolvedRange};
 use crate::planner::partition::PlannedSlice;
 
-/// Emit chained local Git branches (`<prefix>/<slug>`) without touching the user's working tree.
+/// Emit chained local Git branches (`<prefix>/<slug>`) atomically without touching the user's
+/// working tree, enforcing branch-collision and checked-out worktree safety guards.
 pub fn emit_git_stack(
     repo: &GitRepo,
     range: &ResolvedRange,
     slices: &[PlannedSlice],
-    prefix: &str,
-    dry_run: bool,
+    opts: &EmitOptions,
     mode: EmitMode,
 ) -> Result<EmitResult> {
-    let clean_prefix = prefix.trim_end_matches('/');
+    let clean_prefix = opts.prefix.trim_end_matches('/');
     let mut parent_commit = range.base_commit.clone();
     let mut parent_label = range.base_label.clone();
     let mut layers = Vec::with_capacity(slices.len());
+    let mut branch_commits: Vec<(String, String)> = Vec::with_capacity(slices.len());
     let total = slices.len();
 
     for slice in slices {
@@ -30,17 +34,16 @@ pub fn emit_git_stack(
         } else {
             format!("{clean_prefix}/{}", slice.slug)
         };
-        let msg = build_commit_message(slice.index, total, &slice.slug, &slice.files);
+        let msg = build_commit_message(repo, slice, total, opts);
         let title = msg.lines().next().unwrap_or(&slice.slug).to_string();
 
-        let commit_sha = if dry_run {
+        let commit_sha = if opts.dry_run {
             format!("dry-run-{:02}", slice.index)
         } else {
-            let c = repo.commit_tree(&tree_sha, &parent_commit, &msg)?;
-            repo.update_branch_ref(&branch, &c)?;
-            c
+            repo.commit_tree(&tree_sha, &parent_commit, &msg, opts.gpg_sign)?
         };
 
+        branch_commits.push((branch.clone(), commit_sha.clone()));
         layers.push(EmittedLayer {
             index: slice.index,
             slug: slice.slug.clone(),
@@ -55,40 +58,50 @@ pub fn emit_git_stack(
         parent_label = branch;
     }
 
+    let mut warnings = Vec::new();
+    let mut pruned_branches = Vec::new();
+
+    if !opts.dry_run {
+        let prune_scope = if clean_prefix.is_empty() {
+            None
+        } else {
+            Some(clean_prefix)
+        };
+        let (updates, pruned, prep_warnings) = prepare_ref_updates(
+            repo,
+            &branch_commits,
+            prune_scope,
+            opts.force,
+            opts.prune_prefix,
+        )?;
+        warnings.extend(prep_warnings);
+        pruned_branches = pruned;
+        repo.apply_ref_updates_atomic(&updates, "diffslice: emit git-stack")?;
+        save_undo_manifest(repo, mode, &updates)?;
+    }
+
     let stack_markdown = build_stack_markdown(&range.base_label, &layers);
     let mut next_steps = Vec::new();
-    if mode == EmitMode::GlabStack {
-        let branch_list: Vec<&str> = layers.iter().filter_map(|l| l.branch.as_deref()).collect();
-        if !branch_list.is_empty() {
-            next_steps.push(format!("git push -u origin {}", branch_list.join(" ")));
-            for l in &layers {
-                if let Some(br) = &l.branch {
-                    next_steps.push(format!(
-                        "glab mr create --source-branch {br} --target-branch {} --title \"{}\"",
-                        l.parent_ref, l.title
-                    ));
-                }
-            }
-        }
-    } else if !layers.is_empty() {
-        let branch_list: Vec<&str> = layers.iter().filter_map(|l| l.branch.as_deref()).collect();
+    if !layers.is_empty() {
+        let branch_list: Vec<String> = layers
+            .iter()
+            .filter_map(|l| l.branch.as_deref().map(shell_quote))
+            .collect();
         next_steps.push(format!(
-            "Inspect stack: git log --oneline --decorate {}..{}",
-            range.base_label,
-            branch_list.last().copied().unwrap_or("HEAD")
+            "git log --oneline --decorate {}..{}",
+            shell_quote(&range.base_label),
+            branch_list.last().map(String::as_str).unwrap_or("HEAD")
         ));
-        next_steps.push(format!(
-            "Push stack:    git push -u origin {}",
-            branch_list.join(" ")
-        ));
+        next_steps.push(format!("git push -u origin {}", branch_list.join(" ")));
     }
 
     Ok(EmitResult {
         mode,
-        dry_run,
+        dry_run: opts.dry_run,
         layers,
         stack_markdown,
-        warnings: Vec::new(),
+        warnings,
         next_steps,
+        pruned_branches,
     })
 }

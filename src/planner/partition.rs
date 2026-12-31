@@ -4,8 +4,8 @@ use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use petgraph::algo::tarjan_scc;
 use serde::{Deserialize, Serialize};
 
-use crate::analysis::graph::{DependencyGraph, Layer};
-use crate::config::RuntimeConfig;
+use crate::analysis::graph::{DependencyGraph, Layer, workspace_root_prefix};
+use crate::config::{RuntimeConfig, path_excluded_from_loc};
 
 /// A single planned PR / branch layer in the output stack.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -19,6 +19,10 @@ pub struct PlannedSlice {
     pub removed_lines: usize,
     pub verified: bool,
     pub tree_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_body: Option<String>,
 }
 
 /// Build an initial dependency-respecting, layer-aware slice partition using Tarjan SCC cycle
@@ -28,7 +32,6 @@ pub fn initial_partition(dag: &DependencyGraph, cfg: &RuntimeConfig) -> Vec<Plan
         return Vec::new();
     }
 
-    // 1. Collapse cycles into SCC super-nodes.
     let sccs = tarjan_scc(&dag.graph);
     let mut unit_to_scc: HashMap<usize, usize> = HashMap::new();
     let mut scc_units: Vec<Vec<usize>> = Vec::with_capacity(sccs.len());
@@ -56,7 +59,6 @@ pub fn initial_partition(dag: &DependencyGraph, cfg: &RuntimeConfig) -> Vec<Plan
         }
     }
 
-    // Compute sort key for each SCC: (min_layer, earliest_path, scc_id).
     let scc_layer: Vec<Layer> = scc_units
         .iter()
         .map(|members| {
@@ -77,7 +79,6 @@ pub fn initial_partition(dag: &DependencyGraph, cfg: &RuntimeConfig) -> Vec<Plan
         (scc_layer[sid], path, sid)
     };
 
-    // 2. Deterministic priority Kahn topological sort.
     let mut heap: BinaryHeap<Reverse<(Layer, String, usize)>> = BinaryHeap::new();
     for (sid, &deg) in in_degree.iter().enumerate() {
         if deg == 0 {
@@ -96,7 +97,6 @@ pub fn initial_partition(dag: &DependencyGraph, cfg: &RuntimeConfig) -> Vec<Plan
         }
     }
 
-    // 3. Pack topologically ordered SCCs into slices respecting layer transitions and `--max-loc`.
     let mut raw_slices: Vec<Vec<usize>> = Vec::new();
     let mut current_units: Vec<usize> = Vec::new();
     let mut current_loc: usize = 0;
@@ -104,7 +104,10 @@ pub fn initial_partition(dag: &DependencyGraph, cfg: &RuntimeConfig) -> Vec<Plan
 
     for sid in topo_sccs {
         let members = &scc_units[sid];
-        let scc_loc: usize = members.iter().map(|&u| dag.units[u].churn()).sum();
+        let scc_loc: usize = members
+            .iter()
+            .map(|&u| effective_loc(dag, u, &cfg.exclude_from_loc))
+            .sum();
         let layer = scc_layer[sid];
 
         let should_flush = !current_units.is_empty()
@@ -124,22 +127,32 @@ pub fn initial_partition(dag: &DependencyGraph, cfg: &RuntimeConfig) -> Vec<Plan
         raw_slices.push(current_units);
     }
 
-    // 4. Enforce `--max-slices` by merging the smallest adjacent slice pair (preserving DAG order).
+    // Enforce `--max-slices` by merging adjacent slices with lowest (layer + workspace + LOC) penalty.
     while raw_slices.len() > cfg.max_slices && raw_slices.len() > 1 {
         let mut best_idx = 0usize;
         let mut best_score = usize::MAX;
 
         for i in 0..(raw_slices.len() - 1) {
-            let loc_a: usize = raw_slices[i].iter().map(|&u| dag.units[u].churn()).sum();
+            let loc_a: usize = raw_slices[i]
+                .iter()
+                .map(|&u| effective_loc(dag, u, &cfg.exclude_from_loc))
+                .sum();
             let loc_b: usize = raw_slices[i + 1]
                 .iter()
-                .map(|&u| dag.units[u].churn())
+                .map(|&u| effective_loc(dag, u, &cfg.exclude_from_loc))
                 .sum();
-            let layer_a = dominant_layer(dag, &raw_slices[i]);
-            let layer_b = dominant_layer(dag, &raw_slices[i + 1]);
-            // Strongly prefer merging adjacent slices of the same layer first.
-            let layer_penalty = if layer_a == layer_b { 0 } else { 10_000 };
-            let score = layer_penalty + loc_a + loc_b;
+            let layer_a = dominant_layer(dag, &raw_slices[i], &cfg.exclude_from_loc);
+            let layer_b = dominant_layer(dag, &raw_slices[i + 1], &cfg.exclude_from_loc);
+            let ws_a = dominant_workspace(dag, &raw_slices[i]);
+            let ws_b = dominant_workspace(dag, &raw_slices[i + 1]);
+
+            let layer_penalty = if layer_a == layer_b { 0 } else { 20_000 };
+            let ws_penalty = if ws_a == ws_b || ws_a.is_empty() || ws_b.is_empty() {
+                0
+            } else {
+                5_000
+            };
+            let score = layer_penalty + ws_penalty + loc_a + loc_b;
             if score < best_score {
                 best_score = score;
                 best_idx = i;
@@ -150,12 +163,16 @@ pub fn initial_partition(dag: &DependencyGraph, cfg: &RuntimeConfig) -> Vec<Plan
         raw_slices[best_idx].extend(merged);
     }
 
-    finalize_slices(dag, raw_slices)
+    finalize_slices(dag, raw_slices, &cfg.exclude_from_loc)
 }
 
 /// Rebuild `PlannedSlice` metadata (clean slugs, file lists, LOC totals) after any unit movement
 /// or slice coalescing.
-pub fn finalize_slices(dag: &DependencyGraph, raw_slices: Vec<Vec<usize>>) -> Vec<PlannedSlice> {
+pub fn finalize_slices(
+    dag: &DependencyGraph,
+    raw_slices: Vec<Vec<usize>>,
+    exclude_from_loc: &[String],
+) -> Vec<PlannedSlice> {
     let non_empty: Vec<Vec<usize>> = raw_slices.into_iter().filter(|s| !s.is_empty()).collect();
 
     let mut slug_counts: HashMap<String, usize> = HashMap::new();
@@ -165,7 +182,7 @@ pub fn finalize_slices(dag: &DependencyGraph, raw_slices: Vec<Vec<usize>>) -> Ve
         unit_ids.sort_unstable();
         unit_ids.dedup();
 
-        let layer = dominant_layer(dag, &unit_ids);
+        let layer = dominant_layer(dag, &unit_ids, exclude_from_loc);
         let mut files: Vec<String> = Vec::new();
         let mut seen_files: HashSet<&str> = HashSet::new();
         let mut added = 0usize;
@@ -200,16 +217,32 @@ pub fn finalize_slices(dag: &DependencyGraph, raw_slices: Vec<Vec<usize>>) -> Ve
             removed_lines: removed,
             verified: false,
             tree_sha: None,
+            custom_title: None,
+            custom_body: None,
         });
     }
 
     out
 }
 
-pub fn dominant_layer(dag: &DependencyGraph, unit_ids: &[usize]) -> Layer {
+fn effective_loc(dag: &DependencyGraph, unit_id: usize, exclude_from_loc: &[String]) -> usize {
+    let u = &dag.units[unit_id];
+    if path_excluded_from_loc(&u.path, exclude_from_loc) {
+        1
+    } else {
+        u.churn()
+    }
+}
+
+pub fn dominant_layer(
+    dag: &DependencyGraph,
+    unit_ids: &[usize],
+    exclude_from_loc: &[String],
+) -> Layer {
     let mut counts: HashMap<Layer, usize> = HashMap::new();
     for &uid in unit_ids {
-        *counts.entry(dag.units[uid].layer).or_insert(0) += dag.units[uid].churn();
+        let w = effective_loc(dag, uid, exclude_from_loc);
+        *counts.entry(dag.units[uid].layer).or_insert(0) += w;
     }
     counts
         .into_iter()
@@ -218,11 +251,25 @@ pub fn dominant_layer(dag: &DependencyGraph, unit_ids: &[usize]) -> Layer {
         .unwrap_or(Layer::Core)
 }
 
+fn dominant_workspace(dag: &DependencyGraph, unit_ids: &[usize]) -> String {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for &uid in unit_ids {
+        let ws = workspace_root_prefix(&dag.units[uid].path);
+        if !ws.is_empty() {
+            *counts.entry(ws).or_insert(0) += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+        .map(|(ws, _)| ws)
+        .unwrap_or_default()
+}
+
 fn infer_slice_slug(layer: Layer, files: &[String]) -> String {
     if layer != Layer::Core {
         return layer.slug().to_string();
     }
-    // Try to derive a meaningful directory slug (e.g. `src/billing/invoice.ts` -> `billing`).
     let mut dir_counts: HashMap<String, usize> = HashMap::new();
     for f in files {
         let parts: Vec<&str> = f.split('/').collect();
@@ -230,7 +277,20 @@ fn infer_slice_slug(layer: Layer, files: &[String]) -> String {
             let clean = seg.to_ascii_lowercase();
             if !matches!(
                 clean.as_str(),
-                "src" | "lib" | "app" | "pkg" | "packages" | "internal" | "."
+                "src"
+                    | "lib"
+                    | "libs"
+                    | "app"
+                    | "apps"
+                    | "pkg"
+                    | "packages"
+                    | "services"
+                    | "crates"
+                    | "cmd"
+                    | "modules"
+                    | "tooling"
+                    | "internal"
+                    | "."
             ) {
                 *dir_counts.entry(sanitize_slug(&clean)).or_insert(0) += 1;
                 break;

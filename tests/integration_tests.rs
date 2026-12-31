@@ -716,3 +716,589 @@ process.exit(0);
     // Should still keep 2 slices ({a_consumer, z_provider} and {m_other}) instead of collapsing to 1!
     assert_eq!(v["report"]["slices"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn branch_overwrite_guard_checked_out_protection_and_undo() {
+    let tmp = init_repo();
+    let root = tmp.path();
+
+    write_file(root, "src/a.ts", b"export const a = 1;\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "init"]);
+
+    git(root, &["checkout", "-b", "feat/guard"]);
+    write_file(root, "src/types/t.ts", b"export type T = number;\n");
+    write_file(
+        root,
+        "src/core/c.ts",
+        b"import { T } from \"../types/t\";\nexport const c: T = 1;\n",
+    );
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "add files"]);
+
+    // 1. First apply creates branches cleanly.
+    let (c1, out1, err1) = run_diffslice(
+        root,
+        &[
+            "--json",
+            "apply",
+            "main..HEAD",
+            "--no-verify",
+            "--max-loc",
+            "1",
+            "--prefix",
+            "slice/guard",
+        ],
+    );
+    assert_eq!(c1, 0, "stderr: {err1}");
+    let v1: Value = serde_json::from_str(&out1).unwrap();
+    let b1 = v1["emit"]["layers"][0]["branch"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Second apply without `--force` MUST refuse to overwrite existing branches (exit 4).
+    let (c2, out2, _err2) = run_diffslice(
+        root,
+        &[
+            "--json",
+            "apply",
+            "main..HEAD",
+            "--no-verify",
+            "--max-loc",
+            "1",
+            "--prefix",
+            "slice/guard",
+        ],
+    );
+    assert_eq!(c2, 4, "expected collision refusal, got stdout: {out2}");
+    let err_json: Value = serde_json::from_str(&out2).expect("structured JSON error");
+    assert_eq!(err_json["error"]["kind"], "git");
+
+    // 3. Passing currently checked-out branch `--branch feat/guard --force` MUST STILL refuse!
+    let (c3, _out3, err3) = run_diffslice(
+        root,
+        &[
+            "apply",
+            "main..HEAD",
+            "--no-verify",
+            "--emit",
+            "commits",
+            "--branch",
+            "feat/guard",
+            "--force",
+        ],
+    );
+    assert_eq!(c3, 4, "must refuse checked-out branch; stderr: {err3}");
+    assert!(err3.contains("checked out"), "stderr: {err3}");
+
+    // 4. `diffslice undo` atomically deletes the created stack branches!
+    let (cu, outu, erru) = run_diffslice(root, &["--json", "undo"]);
+    assert_eq!(cu, 0, "undo failed: {erru}");
+    let vu: Value = serde_json::from_str(&outu).unwrap();
+    assert!(
+        vu["deleted_refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.as_str() == Some(b1.as_str()))
+    );
+    let check_branch = Command::new("git")
+        .current_dir(root)
+        .args(["rev-parse", "--verify", &b1])
+        .output()
+        .unwrap();
+    assert!(
+        !check_branch.status.success(),
+        "branch should be deleted after undo"
+    );
+}
+
+#[test]
+fn uncommitted_with_diverged_main_does_not_revert_teammate_commits_and_staged_works() {
+    let tmp = init_repo();
+    let root = tmp.path();
+
+    write_file(root, "src/base.ts", b"export const base = 1;\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "base"]);
+
+    // Feature branch forks here.
+    git(root, &["checkout", "-b", "feat/work"]);
+    write_file(root, "src/feat.ts", b"export const feat = 1;\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "feat commit"]);
+
+    // Advance `main` with a teammate's commit!
+    git(root, &["checkout", "main"]);
+    write_file(root, "src/teammate.ts", b"export const team = 99;\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "teammate work on main"]);
+
+    // Back to feature branch with uncommitted edit + untracked secret file.
+    git(root, &["checkout", "feat/work"]);
+    write_file(root, "src/feat.ts", b"export const feat = 2;\n");
+    write_file(root, ".env.secret", b"SECRET=hunter2\n");
+
+    // `main --uncommitted --no-untracked` must use merge-base(main, HEAD), so `src/teammate.ts`
+    // is NOT touched/deleted and `.env.secret` is NOT included!
+    let (code, stdout, stderr) = run_diffslice(
+        root,
+        &[
+            "--json",
+            "plan",
+            "main",
+            "--uncommitted",
+            "--no-untracked",
+            "--no-verify",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    let all_files: Vec<&str> = v["report"]["slices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|s| {
+            s["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|f| f.as_str())
+        })
+        .collect();
+    assert!(all_files.contains(&"src/feat.ts"));
+    assert!(
+        !all_files.contains(&"src/teammate.ts"),
+        "must NOT revert teammate.ts!"
+    );
+    assert!(
+        !all_files.contains(&".env.secret"),
+        "must NOT include untracked secret!"
+    );
+
+    // Test `--staged`: stage only `src/feat.ts`, ensure `.env.secret` is never included.
+    git(root, &["add", "src/feat.ts"]);
+    let (scode, sout, serr) = run_diffslice(root, &["--json", "plan", "--staged", "--no-verify"]);
+    assert_eq!(scode, 0, "stderr: {serr}");
+    let sv: Value = serde_json::from_str(&sout).unwrap();
+    assert_eq!(sv["range"]["is_staged"], true);
+    assert_eq!(sv["total_files"], 1);
+}
+
+#[test]
+fn rename_plus_add_same_path_is_deterministic_and_lossless() {
+    let tmp = init_repo();
+    let root = tmp.path();
+
+    write_file(
+        root,
+        "src/billing.ts",
+        b"export function compute(x: number) {\n  return x * 2;\n}\nexport const TAG = 'v1';\n",
+    );
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "base"]);
+
+    git(root, &["checkout", "-b", "feat/rename-add"]);
+    // Rename `src/billing.ts` -> `src/legacy_billing.ts` and add a brand-new `src/billing.ts` shim!
+    fs::rename(
+        root.join("src/billing.ts"),
+        root.join("src/legacy_billing.ts"),
+    )
+    .unwrap();
+    write_file(
+        root,
+        "src/billing.ts",
+        b"export { compute, TAG } from './legacy_billing.js';\n",
+    );
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "rename and add re-export shim"]);
+
+    for _ in 0..5 {
+        let (code, stdout, stderr) = run_diffslice(
+            root,
+            &[
+                "--json",
+                "plan",
+                "main..HEAD",
+                "--no-verify",
+                "--max-loc",
+                "2",
+            ],
+        );
+        assert_eq!(code, 0, "rename+add must never fail; stderr: {stderr}");
+        let v: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(v["report"]["lossless_verified"], true);
+    }
+}
+
+#[test]
+fn baseline_mode_catches_opaque_nonzero_failure_on_intermediate_slice() {
+    let tmp = init_repo();
+    let root = tmp.path();
+
+    // HEAD emits 1 pre-existing structured error, while an intermediate slice with `a.txt` but no
+    // `b.txt` crashes with exit 1 and ZERO structured error lines (opaque failure!).
+    write_file(
+        root,
+        "check_opaque.mjs",
+        br#"import fs from "node:fs";
+if (fs.existsSync("src/a.txt") && !fs.existsSync("src/b.txt")) {
+  console.error("FATAL: unexpected crash without file:line format");
+  process.exit(1);
+}
+console.error("src/legacy.ts:1:1: preexisting legacy issue");
+process.exit(1);
+"#,
+    );
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "base"]);
+
+    git(root, &["checkout", "-b", "feat/opaque"]);
+    write_file(root, "src/a.txt", b"a\n");
+    write_file(root, "src/b.txt", b"b\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "two files"]);
+
+    let (code, stdout, stderr) = run_diffslice(
+        root,
+        &[
+            "--json",
+            "plan",
+            "main..HEAD",
+            "--max-loc",
+            "1",
+            "--verify-cmd",
+            "node check_opaque.mjs",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    // Because Slice 1 suffered an opaque crash, convergence MUST have coalesced {a, b} into 1 slice!
+    assert_eq!(v["report"]["slices"].as_array().unwrap().len(), 1);
+    assert!(!v["report"]["events"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn alembic_migration_chain_orders_parent_before_child_and_before_models() {
+    let tmp = init_repo();
+    let root = tmp.path();
+
+    write_file(root, "app/__init__.py", b"");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "base"]);
+
+    git(root, &["checkout", "-b", "feat/alembic"]);
+    // Notice child filename `09f8e7_...` sorts lexicographically BEFORE parent `a1b2c3_...`!
+    write_file(
+        root,
+        "alembic/versions/a1b2c3_add_tax_table.py",
+        b"revision = 'a1b2c3'\ndown_revision = None\ndef upgrade():\n    pass\n",
+    );
+    write_file(
+        root,
+        "alembic/versions/09f8e7_add_tax_fk.py",
+        b"revision = '09f8e7'\ndown_revision = 'a1b2c3'\ndef upgrade():\n    pass\n",
+    );
+    write_file(
+        root,
+        "app/models/tax.py",
+        b"class TaxModel:\n    rate: float = 0.2\n",
+    );
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "add migrations and orm model"]);
+
+    let (code, stdout, stderr) = run_diffslice(
+        root,
+        &[
+            "--json",
+            "plan",
+            "main..HEAD",
+            "--no-verify",
+            "--max-loc",
+            "4",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    let slices = v["report"]["slices"].as_array().unwrap();
+    let slice_of = |target: &str| -> usize {
+        slices
+            .iter()
+            .position(|s| {
+                s["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|f| f.as_str() == Some(target))
+            })
+            .unwrap()
+    };
+
+    assert!(
+        slice_of("alembic/versions/a1b2c3_add_tax_table.py")
+            <= slice_of("alembic/versions/09f8e7_add_tax_fk.py"),
+        "parent Alembic revision must precede child revision! slices: {stdout}"
+    );
+    assert!(
+        slice_of("alembic/versions/09f8e7_add_tax_fk.py") <= slice_of("app/models/tax.py"),
+        "migrations must precede ORM models! slices: {stdout}"
+    );
+}
+
+#[test]
+fn go_internal_package_graph_and_cmd_layer() {
+    let tmp = init_repo();
+    let root = tmp.path();
+
+    write_file(root, "go.mod", b"module acme.dev/demo\n\ngo 1.24\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "init go module"]);
+
+    git(root, &["checkout", "-b", "feat/go-billing"]);
+    write_file(
+        root,
+        "internal/models/invoice.go",
+        b"package models\n\ntype Invoice struct {\n\tTotal int\n}\n",
+    );
+    write_file(
+        root,
+        "internal/billing/tax.go",
+        b"package billing\n\nimport (\n\tm \"acme.dev/demo/internal/models\"\n)\n\nfunc Compute(inv m.Invoice) int {\n\treturn inv.Total * 2\n}\n",
+    );
+    write_file(
+        root,
+        "cmd/api/main.go",
+        b"package main\n\nimport (\n\t\"acme.dev/demo/internal/billing\"\n\t\"acme.dev/demo/internal/models\"\n)\n\nfunc main() {\n\t_ = billing.Compute(models.Invoice{Total: 10})\n}\n",
+    );
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "add go layers"]);
+
+    let (code, stdout, stderr) = run_diffslice(
+        root,
+        &[
+            "--json",
+            "plan",
+            "main..HEAD",
+            "--no-verify",
+            "--max-loc",
+            "10",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(
+        v["graph_edges"].as_u64().unwrap() >= 2,
+        "expected Go import edges: {stdout}"
+    );
+    let slices = v["report"]["slices"].as_array().unwrap();
+    let slice_of = |target: &str| -> usize {
+        slices
+            .iter()
+            .position(|s| {
+                s["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|f| f.as_str() == Some(target))
+            })
+            .unwrap()
+    };
+
+    assert!(slice_of("internal/models/invoice.go") <= slice_of("internal/billing/tax.go"));
+    assert!(slice_of("internal/billing/tax.go") <= slice_of("cmd/api/main.go"));
+}
+
+#[test]
+fn plan_save_edit_and_apply_from_plan_with_custom_title_and_signoff() {
+    let tmp = init_repo();
+    let root = tmp.path();
+
+    write_file(root, "src/a.ts", b"export const a = 1;\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "base"]);
+
+    git(root, &["checkout", "-b", "feat/plan-edit"]);
+    write_file(
+        root,
+        "src/types/inv.ts",
+        b"export interface Inv { id: string; }\n",
+    );
+    write_file(
+        root,
+        "src/core/calc.ts",
+        b"import { Inv } from '../types/inv';\nexport const run = (i: Inv) => i.id;\n",
+    );
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "add inv"]);
+
+    let plan_file = root.join(".diffslice-tmp-plan.json");
+    let plan_str = plan_file.to_string_lossy().to_string();
+    let (pcode, _pout, perr) = run_diffslice(
+        root,
+        &[
+            "plan",
+            "main..HEAD",
+            "--no-verify",
+            "--max-loc",
+            "1",
+            "--save-plan",
+            &plan_str,
+        ],
+    );
+    assert_eq!(pcode, 0, "plan save failed: {perr}");
+
+    // Customize the first slice's title in the saved JSON plan.
+    let mut saved: Value = serde_json::from_str(&fs::read_to_string(&plan_file).unwrap()).unwrap();
+    saved["report"]["slices"][0]["custom_title"] =
+        Value::String("feat(types): introduce Inv contract".to_string());
+    fs::write(&plan_file, serde_json::to_string_pretty(&saved).unwrap()).unwrap();
+
+    let (acode, aout, aerr) = run_diffslice(
+        root,
+        &[
+            "--json",
+            "apply",
+            "--from-plan",
+            &plan_str,
+            "--signoff",
+            "--emit",
+            "git-stack",
+            "--prefix",
+            "slice/edited",
+        ],
+    );
+    assert_eq!(acode, 0, "apply from-plan failed: {aerr}");
+    let av: Value = serde_json::from_str(&aout).unwrap();
+    let first_branch = av["emit"]["layers"][0]["branch"].as_str().unwrap();
+    let msg = git(root, &["log", "-1", "--pretty=%B", first_branch]);
+    assert!(
+        msg.contains("feat(types): introduce Inv contract"),
+        "msg: {msg}"
+    );
+    assert!(
+        msg.contains("Signed-off-by: Test User <test@example.com>"),
+        "msg: {msg}"
+    );
+}
+
+#[test]
+fn verify_rejects_broken_ancestry_chain() {
+    let tmp = init_repo();
+    let root = tmp.path();
+
+    write_file(root, "src/a.txt", b"base\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "base"]);
+
+    // Create two independent sibling branches (NOT parent -> child!).
+    git(root, &["checkout", "-b", "branch-1"]);
+    write_file(root, "src/b1.txt", b"1\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "b1"]);
+
+    git(root, &["checkout", "main"]);
+    git(root, &["checkout", "-b", "branch-2"]);
+    write_file(root, "src/b2.txt", b"2\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "b2"]);
+
+    let (code, stdout, _stderr) = run_diffslice(
+        root,
+        &[
+            "--json",
+            "verify",
+            "main",
+            "branch-1",
+            "branch-2",
+            "--verify-cmd",
+            "node -e \"process.exit(0)\"",
+        ],
+    );
+    assert_eq!(code, 2, "must fail broken ancestry; stdout: {stdout}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["all_passed"], false);
+    assert_eq!(v["layers"][0]["ancestry_ok"], true);
+    assert_eq!(v["layers"][1]["ancestry_ok"], false);
+}
+
+#[test]
+fn init_skill_blocks_path_traversal_and_overwrite_without_force() {
+    let tmp = init_repo();
+    let root = tmp.path();
+
+    write_file(root, "a.txt", b"a\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "init"]);
+
+    // Path traversal target must be rejected with exit code 4.
+    let (c_bad, _out, err) = run_diffslice(root, &["init-skill", "--target", "../evil"]);
+    assert_eq!(c_bad, 4, "expected rejection; stderr: {err}");
+
+    // First install succeeds; second without --force fails; third with --force succeeds.
+    let (c1, _, e1) = run_diffslice(root, &["init-skill", "--target", "claude"]);
+    assert_eq!(c1, 0, "stderr: {e1}");
+    let (c2, _, _) = run_diffslice(root, &["init-skill", "--target", "claude"]);
+    assert_eq!(
+        c2, 4,
+        "must refuse overwriting existing SKILL.md without --force"
+    );
+    let (c3, _, e3) = run_diffslice(root, &["init-skill", "--target", "claude", "--force"]);
+    assert_eq!(c3, 0, "stderr: {e3}");
+
+    // `--print` prints the v2 runbook with mandatory safety sections.
+    let (cp, pout, _) = run_diffslice(root, &["init-skill", "--print"]);
+    assert_eq!(cp, 0);
+    assert!(pout.contains("Two-Step Human Approval Gate"));
+    assert!(pout.contains("Deterministic Exit Codes"));
+}
+
+#[test]
+fn scoped_test_matching_does_not_weld_unrelated_workspaces() {
+    let tmp = init_repo();
+    let root = tmp.path();
+
+    write_file(root, "README.md", b"mono\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "init"]);
+
+    git(root, &["checkout", "-b", "feat/monorepo"]);
+    write_file(
+        root,
+        "packages/billing/views.ts",
+        b"export const billingView = 1;\n",
+    );
+    write_file(
+        root,
+        "packages/billing/views.test.ts",
+        b"import { billingView } from './views';\nexport const t = billingView;\n",
+    );
+    write_file(
+        root,
+        "packages/orders/views.ts",
+        b"export const ordersView = 2;\n",
+    );
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "two packages"]);
+
+    let (code, stdout, stderr) = run_diffslice(
+        root,
+        &[
+            "--json",
+            "plan",
+            "main..HEAD",
+            "--no-verify",
+            "--colocate-tests",
+            "--max-loc",
+            "2",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    let slices = v["report"]["slices"].as_array().unwrap();
+    // `packages/orders/views.ts` must NOT be welded into the same slice as `packages/billing/views.test.ts`!
+    assert!(
+        slices.len() >= 2,
+        "unrelated workspace views.ts should remain separate: {stdout}"
+    );
+}

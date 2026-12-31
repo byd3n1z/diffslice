@@ -51,6 +51,7 @@ pub struct FileDiff {
     pub old_bytes: Option<Vec<u8>>,
     pub new_bytes: Option<Vec<u8>>,
     pub is_binary: bool,
+    pub is_gitlink: bool,
     pub hunks: Vec<LineHunk>,
     pub added_lines: usize,
     pub removed_lines: usize,
@@ -62,7 +63,7 @@ impl FileDiff {
     }
 
     pub fn old_text(&self) -> Option<&str> {
-        if self.is_binary {
+        if self.is_binary || self.is_gitlink {
             return None;
         }
         self.old_bytes
@@ -71,7 +72,7 @@ impl FileDiff {
     }
 
     pub fn new_text(&self) -> Option<&str> {
-        if self.is_binary {
+        if self.is_binary || self.is_gitlink {
             return None;
         }
         self.new_bytes
@@ -91,7 +92,7 @@ pub fn extract_file_diffs(
         ));
     }
 
-    let raw = repo.git_stdout_bytes(&[
+    let raw = repo.git_readonly_bytes(&[
         "diff-tree",
         "-r",
         "-M",
@@ -111,18 +112,23 @@ pub fn extract_file_diffs(
 
     let mut diffs = Vec::with_capacity(entries.len());
     for entry in entries {
-        let old_bytes = if is_null_sha(&entry.old_sha) {
+        let is_old_gitlink = entry.old_mode == "160000";
+        let is_new_gitlink = entry.new_mode == "160000";
+        let is_gitlink = is_old_gitlink || is_new_gitlink;
+
+        let old_bytes = if is_null_sha(&entry.old_sha) || is_old_gitlink {
             None
         } else {
             Some(repo.read_blob_by_sha(&entry.old_sha)?)
         };
-        let new_bytes = if is_null_sha(&entry.new_sha) {
+        let new_bytes = if is_null_sha(&entry.new_sha) || is_new_gitlink {
             None
         } else {
             Some(repo.read_blob_by_sha(&entry.new_sha)?)
         };
 
-        let is_binary = old_bytes.as_deref().is_some_and(looks_binary)
+        let is_binary = is_gitlink
+            || old_bytes.as_deref().is_some_and(looks_binary)
             || new_bytes.as_deref().is_some_and(looks_binary)
             || old_bytes
                 .as_deref()
@@ -157,6 +163,7 @@ pub fn extract_file_diffs(
             old_bytes,
             new_bytes,
             is_binary,
+            is_gitlink,
             hunks,
             added_lines,
             removed_lines,
@@ -287,8 +294,16 @@ fn parse_raw_diff_tree_z(raw: &[u8]) -> Result<Vec<RawDiffEntry>> {
                         "truncated rename/copy entry in git diff-tree".to_string(),
                     ));
                 }
-                let old_path = String::from_utf8_lossy(parts[i + 1]).to_string();
-                let new_path = String::from_utf8_lossy(parts[i + 2]).to_string();
+                let old_path = std::str::from_utf8(parts[i + 1])
+                    .map_err(|e| {
+                        DiffSliceError::Git(format!("non-utf8 renamed source path in diff: {e}"))
+                    })?
+                    .to_string();
+                let new_path = std::str::from_utf8(parts[i + 2])
+                    .map_err(|e| {
+                        DiffSliceError::Git(format!("non-utf8 renamed target path in diff: {e}"))
+                    })?
+                    .to_string();
                 let status = if first_char == 'R' {
                     FileStatus::Renamed { old_path }
                 } else {
@@ -310,7 +325,9 @@ fn parse_raw_diff_tree_z(raw: &[u8]) -> Result<Vec<RawDiffEntry>> {
                         "truncated path entry in git diff-tree".to_string(),
                     ));
                 }
-                let path = String::from_utf8_lossy(parts[i + 1]).to_string();
+                let path = std::str::from_utf8(parts[i + 1])
+                    .map_err(|e| DiffSliceError::Git(format!("non-utf8 file path in diff: {e}")))?
+                    .to_string();
                 let status = match first_char {
                     'A' => FileStatus::Added,
                     'D' => FileStatus::Deleted,
@@ -355,14 +372,12 @@ mod tests {
         assert_eq!(added, 2);
         assert_eq!(removed, 2);
 
-        // Apply only first hunk
         let mid = synthesize_partial_text(before, after, &hunks[..1]);
         assert_eq!(
             String::from_utf8(mid).unwrap(),
             "line1\r\nline2_mod\r\nline3\r\nline4\r\nline5"
         );
 
-        // Apply all hunks -> exact byte equality
         let full = synthesize_partial_text(before, after, &hunks);
         assert_eq!(full, after.as_bytes());
     }

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use crate::analysis::graph::ChangeUnit;
 use crate::error::{DiffSliceError, Result};
@@ -8,7 +8,14 @@ use crate::git::diff::{FileDiff, FileStatus, LineHunk, synthesize_partial_text};
 /// Exact file state for one path in a synthesized intermediate slice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileSnapshot {
-    Present { mode: String, bytes: Vec<u8> },
+    Present {
+        mode: String,
+        bytes: Vec<u8>,
+    },
+    /// Submodule gitlink (`160000`) pointing directly to a commit SHA.
+    Gitlink {
+        commit_sha: String,
+    },
     Deleted,
 }
 
@@ -21,18 +28,23 @@ pub struct PrefixState {
 
 impl PrefixState {
     /// Synthesize the exact file states for the given cumulative set of `ChangeUnit` indices.
+    ///
+    /// Uses deterministic `BTreeMap` ordering and a strict two-pass merge (deletions first,
+    /// creations/modifications second) so rename+add (`a -> b` + new `a`) and chained renames
+    /// (`a -> b`, `b -> c`) can never clobber a newly created file.
     pub fn build(
         file_diffs: &[FileDiff],
         units: &[ChangeUnit],
         included_unit_ids: &[usize],
     ) -> Self {
-        let mut by_file: HashMap<usize, Vec<&ChangeUnit>> = HashMap::new();
+        let mut by_file: BTreeMap<usize, Vec<&ChangeUnit>> = BTreeMap::new();
         for &uid in included_unit_ids {
             let unit = &units[uid];
             by_file.entry(unit.file_idx).or_default().push(unit);
         }
 
-        let mut files = BTreeMap::new();
+        let mut deletions: Vec<String> = Vec::new();
+        let mut presents: Vec<(String, FileSnapshot)> = Vec::new();
 
         for (file_idx, selected_units) in by_file {
             let fd = &file_diffs[file_idx];
@@ -41,61 +53,82 @@ impl PrefixState {
 
             match &fd.status {
                 FileStatus::Deleted => {
-                    files.insert(fd.path.clone(), FileSnapshot::Deleted);
+                    deletions.push(fd.path.clone());
                 }
                 FileStatus::Added => {
-                    let bytes = fd.new_bytes.clone().unwrap_or_default();
-                    files.insert(
-                        fd.path.clone(),
-                        FileSnapshot::Present {
-                            mode: fd.new_mode.clone(),
-                            bytes,
-                        },
-                    );
+                    presents.push((fd.path.clone(), full_target_snapshot(fd)));
                 }
                 FileStatus::Renamed { old_path } => {
-                    // Remove old path and materialize new path.
-                    files.insert(old_path.clone(), FileSnapshot::Deleted);
-                    let bytes = if all_units_selected || fd.is_binary {
-                        fd.new_bytes.clone().unwrap_or_default()
+                    deletions.push(old_path.clone());
+                    let snap = if fd.new_mode == "160000" {
+                        FileSnapshot::Gitlink {
+                            commit_sha: fd.new_sha.clone(),
+                        }
                     } else {
-                        synthesize_selected_hunks(fd, &selected_units)
-                    };
-                    files.insert(
-                        fd.path.clone(),
+                        let bytes = if all_units_selected || fd.is_binary {
+                            fd.new_bytes.clone().unwrap_or_default()
+                        } else {
+                            synthesize_selected_hunks(fd, &selected_units)
+                        };
                         FileSnapshot::Present {
                             mode: fd.new_mode.clone(),
                             bytes,
-                        },
-                    );
+                        }
+                    };
+                    presents.push((fd.path.clone(), snap));
                 }
                 FileStatus::Copied { .. } | FileStatus::TypeChanged => {
-                    let bytes = fd.new_bytes.clone().unwrap_or_default();
-                    files.insert(
-                        fd.path.clone(),
-                        FileSnapshot::Present {
-                            mode: fd.new_mode.clone(),
-                            bytes,
-                        },
-                    );
+                    presents.push((fd.path.clone(), full_target_snapshot(fd)));
                 }
                 FileStatus::Modified => {
-                    let bytes = if all_units_selected || fd.is_binary {
-                        fd.new_bytes.clone().unwrap_or_default()
+                    if fd.new_mode == "160000" {
+                        presents.push((
+                            fd.path.clone(),
+                            FileSnapshot::Gitlink {
+                                commit_sha: fd.new_sha.clone(),
+                            },
+                        ));
                     } else {
-                        synthesize_selected_hunks(fd, &selected_units)
-                    };
-                    let mode = if all_units_selected {
-                        fd.new_mode.clone()
-                    } else {
-                        fd.old_mode.clone()
-                    };
-                    files.insert(fd.path.clone(), FileSnapshot::Present { mode, bytes });
+                        let bytes = if all_units_selected || fd.is_binary {
+                            fd.new_bytes.clone().unwrap_or_default()
+                        } else {
+                            synthesize_selected_hunks(fd, &selected_units)
+                        };
+                        let mode = if all_units_selected {
+                            fd.new_mode.clone()
+                        } else {
+                            fd.old_mode.clone()
+                        };
+                        presents.push((fd.path.clone(), FileSnapshot::Present { mode, bytes }));
+                    }
                 }
             }
         }
 
+        // Pass 1: Deletions (including rename `old_path` removals).
+        // Pass 2: Creations & modifications (always take precedence over a deletion of the same path).
+        let mut files = BTreeMap::new();
+        for path in deletions {
+            files.insert(path, FileSnapshot::Deleted);
+        }
+        for (path, snap) in presents {
+            files.insert(path, snap);
+        }
+
         Self { files }
+    }
+}
+
+fn full_target_snapshot(fd: &FileDiff) -> FileSnapshot {
+    if fd.new_mode == "160000" {
+        FileSnapshot::Gitlink {
+            commit_sha: fd.new_sha.clone(),
+        }
+    } else {
+        FileSnapshot::Present {
+            mode: fd.new_mode.clone(),
+            bytes: fd.new_bytes.clone().unwrap_or_default(),
+        }
     }
 }
 
@@ -130,17 +163,25 @@ pub fn write_prefix_tree(repo: &GitRepo, base_tree: &str, state: &PrefixState) -
         repo.git_with_env_and_stdin(&["read-tree", base_tree], &env, &[])?;
 
         let mut index_info = Vec::new();
+        // Write deletions before creations so file<->directory replacements succeed cleanly.
+        for (path, snapshot) in &state.files {
+            if matches!(snapshot, FileSnapshot::Deleted) {
+                index_info.extend_from_slice(
+                    format!("0 0000000000000000000000000000000000000000\t{path}\0").as_bytes(),
+                );
+            }
+        }
         for (path, snapshot) in &state.files {
             match snapshot {
                 FileSnapshot::Present { mode, bytes } => {
                     let blob_sha = repo.hash_object_blob(bytes)?;
                     index_info.extend_from_slice(format!("{mode} {blob_sha}\t{path}\0").as_bytes());
                 }
-                FileSnapshot::Deleted => {
-                    index_info.extend_from_slice(
-                        format!("0 0000000000000000000000000000000000000000\t{path}\0").as_bytes(),
-                    );
+                FileSnapshot::Gitlink { commit_sha } => {
+                    index_info
+                        .extend_from_slice(format!("160000 {commit_sha}\t{path}\0").as_bytes());
                 }
+                FileSnapshot::Deleted => {}
             }
         }
 
