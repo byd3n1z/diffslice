@@ -1,3 +1,4 @@
+pub mod batch;
 pub mod diff;
 pub mod synth;
 pub mod worktree;
@@ -6,10 +7,12 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DiffSliceError, Result};
+use crate::git::batch::{GitBatchSession, GitObjectKind};
 
 /// Resolved base and target snapshots for a slicing operation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,11 +50,13 @@ pub struct RangeOptions<'a> {
     pub excludes: &'a [String],
 }
 
-/// Thin, pure-Rust Git plumbing wrapper backed by the system `git` executable.
+/// Thin, pure-Rust Git plumbing wrapper backed by the system `git` executable + a shared
+/// persistent `git cat-file --batch` session and blob-SHA deduplication cache.
 #[derive(Debug, Clone)]
 pub struct GitRepo {
     pub root: PathBuf,
     pub git_dir: PathBuf,
+    pub batch: Arc<GitBatchSession>,
 }
 
 impl GitRepo {
@@ -65,7 +70,22 @@ impl GitRepo {
         } else {
             root.join(git_dir_path)
         };
-        Ok(Self { root, git_dir })
+        let batch = Arc::new(GitBatchSession::new(root.clone()));
+        Ok(Self {
+            root,
+            git_dir,
+            batch,
+        })
+    }
+
+    /// Read a Git object (`blob` or `tree`) via the persistent `git cat-file --batch` pipe.
+    pub fn read_tree_object(
+        &self,
+        tree_sha: &str,
+        rel_path: &str,
+    ) -> Result<Option<(GitObjectKind, Vec<u8>)>> {
+        let spec = format!("{tree_sha}:{rel_path}");
+        self.batch.read_object(&spec)
     }
 
     pub fn git(&self, args: &[&str]) -> Result<Output> {
@@ -545,12 +565,23 @@ impl GitRepo {
     }
 
     pub fn read_blob_by_sha(&self, sha: &str) -> Result<Vec<u8>> {
-        self.git_readonly_bytes(&["cat-file", "blob", sha])
+        if let Some(bytes) = self.batch.read_blob(sha)? {
+            self.batch.remember_blob_sha(&bytes, sha);
+            return Ok(bytes);
+        }
+        let bytes = self.git_readonly_bytes(&["cat-file", "blob", sha])?;
+        self.batch.remember_blob_sha(&bytes, sha);
+        Ok(bytes)
     }
 
     pub fn hash_object_blob(&self, bytes: &[u8]) -> Result<String> {
+        if let Some(cached) = self.batch.lookup_blob_sha(bytes) {
+            return Ok(cached);
+        }
         let out = self.git_with_stdin(&["hash-object", "-w", "--stdin"], bytes)?;
-        Ok(String::from_utf8_lossy(&out).trim().to_string())
+        let sha = String::from_utf8_lossy(&out).trim().to_string();
+        self.batch.remember_blob_sha(bytes, &sha);
+        Ok(sha)
     }
 
     pub fn resolve_identity(&self) -> (Option<String>, Option<String>) {

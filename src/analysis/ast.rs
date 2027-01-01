@@ -13,6 +13,7 @@ use rustpython_parser::ast::Ranged;
 use rustpython_parser::{Parse, ast as py_ast};
 use serde::{Deserialize, Serialize};
 
+use crate::analysis::lexer::{LexMode, LexState};
 use crate::git::diff::LineHunk;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -23,6 +24,10 @@ pub enum Language {
     Python,
     Go,
     Rust,
+    Java,
+    Kotlin,
+    CSharp,
+    Schema,
     Other,
 }
 
@@ -39,6 +44,10 @@ impl Language {
             "py" | "pyi" => Self::Python,
             "go" => Self::Go,
             "rs" => Self::Rust,
+            "java" => Self::Java,
+            "kt" | "kts" => Self::Kotlin,
+            "cs" => Self::CSharp,
+            "proto" | "prisma" | "graphql" | "gql" => Self::Schema,
             _ => Self::Other,
         }
     }
@@ -82,6 +91,7 @@ pub struct RustModDecl {
 #[derive(Debug, Clone, Default)]
 pub struct FileAnalysis {
     pub language: Option<Language>,
+    pub package_name: Option<String>,
     pub blocks: Vec<AstBlock>,
     pub imports: Vec<ImportRef>,
     pub defined_symbols: BTreeSet<String>,
@@ -92,7 +102,8 @@ pub struct FileAnalysis {
 }
 
 /// Analyze a source file using 100% pure-Rust parsers (`oxc_parser` for TS/JS,
-/// `rustpython-parser` for Python, structured pure-Rust parsers for Go and Rust).
+/// `rustpython-parser` for Python, and LexState-backed structured parsers for Go, Rust,
+/// Java/Kotlin, C#/.NET, and Protobuf/Prisma/GraphQL schemas).
 pub fn analyze_source(path: &str, text: &str) -> FileAnalysis {
     let lang = Language::from_path(path);
     let mut analysis = match lang {
@@ -100,6 +111,10 @@ pub fn analyze_source(path: &str, text: &str) -> FileAnalysis {
         Language::Python => analyze_python(path, text),
         Language::Go => analyze_go(text),
         Language::Rust => analyze_rust(text),
+        Language::Java => analyze_jvm(text, false),
+        Language::Kotlin => analyze_jvm(text, true),
+        Language::CSharp => analyze_csharp(text),
+        Language::Schema => analyze_schema(path, text),
         Language::Other => FileAnalysis::default(),
     };
     analysis.language = Some(lang);
@@ -792,12 +807,11 @@ fn analyze_go(text: &str) -> FileAnalysis {
 
             let start = i;
             let mut end = i + 1;
-            let mut brace_depth: i32 =
-                stripped.matches('{').count() as i32 - stripped.matches('}').count() as i32;
-            while brace_depth > 0 && end < lines.len() {
-                let inner = strip_go_line_comment(lines[end]);
-                brace_depth +=
-                    inner.matches('{').count() as i32 - inner.matches('}').count() as i32;
+            let mut lex = LexState::new(LexMode::Go);
+            let (mut brace_depth, _) = lex.scan_line(lines[i]);
+            while (brace_depth > 0 || !lex.is_normal()) && end < lines.len() {
+                let (d, _) = lex.scan_line(lines[end]);
+                brace_depth += d;
                 end += 1;
             }
             analysis.blocks.push(AstBlock {
@@ -977,20 +991,25 @@ fn analyze_rust(text: &str) -> FileAnalysis {
             }
 
             let mut end = i + 1;
-            let mut brace_depth = rust_brace_delta(stripped);
-            let mut ended_with_semi = brace_depth == 0 && stripped.ends_with(';');
+            let mut lex = LexState::new(LexMode::Rust);
+            let (mut brace_depth, first_code) = lex.scan_line(lines[i]);
+            let mut ended_with_semi =
+                brace_depth == 0 && lex.is_normal() && first_code.trim().ends_with(';');
             while !ended_with_semi && end < lines.len() {
-                if brace_depth == 0 && lines[end - 1].contains('}') {
+                if brace_depth == 0 && lex.is_normal() && first_code.contains('}') && end == i + 1 {
                     break;
                 }
-                let inner = strip_go_line_comment(lines[end]);
-                brace_depth += rust_brace_delta(inner);
-                if brace_depth <= 0 && (inner.contains('}') || inner.trim().ends_with(';')) {
+                let (d, code) = lex.scan_line(lines[end]);
+                brace_depth += d;
+                if brace_depth <= 0
+                    && lex.is_normal()
+                    && (code.contains('}') || code.trim().ends_with(';'))
+                {
                     end += 1;
                     break;
                 }
                 end += 1;
-                if brace_depth == 0 && inner.trim().ends_with(';') {
+                if brace_depth == 0 && lex.is_normal() && code.trim().ends_with(';') {
                     ended_with_semi = true;
                 }
             }
@@ -1012,35 +1031,6 @@ fn analyze_rust(text: &str) -> FileAnalysis {
 
     analysis.is_mostly_types = type_decls > 0 && value_decls == 0;
     analysis
-}
-
-fn rust_brace_delta(line: &str) -> i32 {
-    let mut depth = 0i32;
-    let mut in_str = false;
-    let mut escaped = false;
-    let bytes = line.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-        } else {
-            match b {
-                b'"' => in_str = true,
-                b'{' => depth += 1,
-                b'}' => depth -= 1,
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    depth
 }
 
 /// Expand a Rust `use` statement (including nested brace trees like
@@ -1116,6 +1106,241 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
     parts
 }
 
+/// Structured pure-Rust analyzer for Java and Kotlin files.
+fn analyze_jvm(text: &str, is_kotlin: bool) -> FileAnalysis {
+    let mut analysis = FileAnalysis::default();
+    let pkg_re = Regex::new(r"^package\s+([A-Za-z0-9_.]+)\s*;?").expect("valid regex");
+    let imp_re = Regex::new(
+        r"^import\s+(static\s+)?([A-Za-z0-9_.*]+)(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?\s*;?",
+    )
+    .expect("valid regex");
+    let decl_re = Regex::new(
+        r"^(?:(?:public|private|protected|internal|abstract|final|sealed|open|data|value|enum|static|suspend|inline)\s+)*(class|interface|enum|record|object|fun|typealias)\s+(?:<[^>]*>\s*)?([A-Za-z_][A-Za-z0-9_]*)",
+    )
+    .expect("valid regex");
+
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0usize;
+    let mut type_decls = 0usize;
+    let mut value_decls = 0usize;
+    let mut lex = LexState::new(LexMode::CFamily);
+
+    while i < lines.len() {
+        let (delta, code) = lex.scan_line(lines[i]);
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+        if let Some(cap) = pkg_re.captures(trimmed) {
+            analysis.package_name = Some(cap[1].to_string());
+            i += 1;
+            continue;
+        }
+        if let Some(cap) = imp_re.captures(trimmed) {
+            let spec = cap[2].to_string();
+            let leaf = cap
+                .get(3)
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_else(|| spec.rsplit('.').next().unwrap_or(&spec).to_string());
+            analysis.imports.push(ImportRef {
+                specifier: spec,
+                py_level: 0,
+                symbols: if leaf == "*" { Vec::new() } else { vec![leaf] },
+                is_reexport: false,
+            });
+            analysis.blocks.push(AstBlock {
+                start_line: i,
+                end_line: i + 1,
+                is_import: true,
+                is_export: false,
+                is_type_only: false,
+                defined_symbols: Vec::new(),
+            });
+            i += 1;
+            continue;
+        }
+        if let Some(cap) = decl_re.captures(trimmed) {
+            let kind = &cap[1];
+            let sym = cap[2].to_string();
+            let is_ty = matches!(kind, "interface" | "enum" | "record" | "typealias")
+                || (is_kotlin && trimmed.contains("data class"));
+            if is_ty {
+                type_decls += 1;
+            } else {
+                value_decls += 1;
+            }
+            let is_pub = !trimmed.contains("private ");
+            analysis.defined_symbols.insert(sym.clone());
+            if is_pub {
+                analysis.exported_symbols.insert(sym.clone());
+            }
+            let start = i;
+            let mut end = i + 1;
+            let mut brace_depth = delta;
+            while (brace_depth > 0 || !lex.is_normal()) && end < lines.len() {
+                let (d, _) = lex.scan_line(lines[end]);
+                brace_depth += d;
+                end += 1;
+            }
+            analysis.blocks.push(AstBlock {
+                start_line: start,
+                end_line: end,
+                is_import: false,
+                is_export: is_pub,
+                is_type_only: is_ty,
+                defined_symbols: vec![sym],
+            });
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+
+    analysis.is_mostly_types = type_decls > 0 && value_decls == 0;
+    analysis
+}
+
+/// Structured pure-Rust analyzer for C# / .NET source files.
+fn analyze_csharp(text: &str) -> FileAnalysis {
+    let mut analysis = FileAnalysis::default();
+    let ns_re = Regex::new(r"^namespace\s+([A-Za-z0-9_.]+)").expect("valid regex");
+    let using_re =
+        Regex::new(r"^(?:global\s+)?using\s+(?:static\s+)?(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?([A-Za-z0-9_.]+)\s*;")
+            .expect("valid regex");
+    let decl_re = Regex::new(
+        r"^(?:(?:public|private|protected|internal|abstract|sealed|static|partial|readonly|ref)\s+)*(class|record|struct|interface|enum)\s+(?:class\s+|struct\s+)?([A-Za-z_][A-Za-z0-9_]*)",
+    )
+    .expect("valid regex");
+
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0usize;
+    let mut type_decls = 0usize;
+    let mut value_decls = 0usize;
+    let mut lex = LexState::new(LexMode::CFamily);
+
+    while i < lines.len() {
+        let (delta, code) = lex.scan_line(lines[i]);
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+        if let Some(cap) = ns_re.captures(trimmed) {
+            analysis.package_name = Some(cap[1].to_string());
+            i += 1;
+            continue;
+        }
+        if let Some(cap) = using_re.captures(trimmed) {
+            analysis.imports.push(ImportRef {
+                specifier: cap[1].to_string(),
+                py_level: 0,
+                symbols: Vec::new(),
+                is_reexport: false,
+            });
+            analysis.blocks.push(AstBlock {
+                start_line: i,
+                end_line: i + 1,
+                is_import: true,
+                is_export: false,
+                is_type_only: false,
+                defined_symbols: Vec::new(),
+            });
+            i += 1;
+            continue;
+        }
+        if let Some(cap) = decl_re.captures(trimmed) {
+            let kind = &cap[1];
+            let sym = cap[2].to_string();
+            let is_ty = matches!(kind, "interface" | "enum" | "record" | "struct");
+            if is_ty {
+                type_decls += 1;
+            } else {
+                value_decls += 1;
+            }
+            let is_pub = trimmed.starts_with("public ") || trimmed.contains(" public ");
+            analysis.defined_symbols.insert(sym.clone());
+            if is_pub {
+                analysis.exported_symbols.insert(sym.clone());
+            }
+            let start = i;
+            let mut end = i + 1;
+            let mut brace_depth = delta;
+            while (brace_depth > 0 || !lex.is_normal()) && end < lines.len() {
+                let (d, _) = lex.scan_line(lines[end]);
+                brace_depth += d;
+                end += 1;
+            }
+            analysis.blocks.push(AstBlock {
+                start_line: start,
+                end_line: end,
+                is_import: false,
+                is_export: is_pub,
+                is_type_only: is_ty,
+                defined_symbols: vec![sym],
+            });
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+
+    analysis.is_mostly_types = type_decls > 0 && value_decls == 0;
+    analysis
+}
+
+/// Pure-Rust analyzer for cross-language schema definitions (`.proto`, `.prisma`, `.graphql`/`.gql`).
+fn analyze_schema(path: &str, text: &str) -> FileAnalysis {
+    let mut analysis = FileAnalysis {
+        is_mostly_types: true,
+        ..FileAnalysis::default()
+    };
+    let lower = path.to_ascii_lowercase();
+    let proto_imp_re =
+        Regex::new(r#"^import\s+(?:public\s+|weak\s+)?"([^"]+)""#).expect("valid regex");
+    let decl_re = Regex::new(
+        r"^(?:message|service|enum|model|type|interface|input|union|scalar)\s+([A-Za-z_][A-Za-z0-9_]*)",
+    )
+    .expect("valid regex");
+
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if lower.ends_with(".proto")
+            && let Some(cap) = proto_imp_re.captures(trimmed)
+        {
+            analysis.imports.push(ImportRef {
+                specifier: cap[1].to_string(),
+                py_level: 0,
+                symbols: Vec::new(),
+                is_reexport: trimmed.contains(" public "),
+            });
+            analysis.blocks.push(AstBlock {
+                start_line: idx,
+                end_line: idx + 1,
+                is_import: true,
+                is_export: false,
+                is_type_only: true,
+                defined_symbols: Vec::new(),
+            });
+            continue;
+        }
+        if let Some(cap) = decl_re.captures(trimmed) {
+            let sym = cap[1].to_string();
+            analysis.defined_symbols.insert(sym.clone());
+            analysis.exported_symbols.insert(sym.clone());
+            analysis.blocks.push(AstBlock {
+                start_line: idx,
+                end_line: idx + 1,
+                is_import: false,
+                is_export: true,
+                is_type_only: true,
+                defined_symbols: vec![sym],
+            });
+        }
+    }
+    analysis
+}
+
 /// Result of grouping modified file hunks into AST-aligned change units.
 #[derive(Debug, Clone)]
 pub struct HunkGrouping {
@@ -1156,31 +1381,69 @@ pub fn group_hunks_import_aware(
             | Language::Python
             | Language::Go
             | Language::Rust
+            | Language::Java
+            | Language::Kotlin
+            | Language::CSharp
     );
 
     let mut import_hunks = Vec::new();
     let mut body_hunks = Vec::new();
+    let mut has_import_changes = false;
 
     for (idx, h) in hunks.iter().enumerate() {
-        let after_end = h.after_end.max(h.after_start + 1);
-        let touches_new_import = new_analysis.blocks.iter().any(|blk| {
-            blk.is_import && ranges_overlap(h.after_start, after_end, blk.start_line, blk.end_line)
-        });
-        let touches_old_import = old_analysis.is_some_and(|old_a| {
-            let before_end = h.before_end.max(h.before_start + 1);
-            old_a.blocks.iter().any(|blk| {
+        let has_new_lines = h.after_end > h.after_start;
+        let has_old_lines = h.before_end > h.before_start;
+
+        let touches_new_import = has_new_lines
+            && new_analysis.blocks.iter().any(|blk| {
                 blk.is_import
-                    && ranges_overlap(h.before_start, before_end, blk.start_line, blk.end_line)
-            })
-        });
+                    && ranges_overlap(h.after_start, h.after_end, blk.start_line, blk.end_line)
+            });
+        let touches_old_import = has_old_lines
+            && old_analysis.is_some_and(|old_a| {
+                old_a.blocks.iter().any(|blk| {
+                    blk.is_import
+                        && ranges_overlap(
+                            h.before_start,
+                            h.before_end,
+                            blk.start_line,
+                            blk.end_line,
+                        )
+                })
+            });
         if touches_new_import || touches_old_import {
-            import_hunks.push(idx);
+            has_import_changes = true;
+            // Check whether this hunk ALSO modifies a non-import body declaration (mixed hunk).
+            // Keeping mixed hunks in `body_hunks` ensures `ImportLedger` rebuilds the import header
+            // cleanly while NEVER dropping the attached body lines on intermediate slices!
+            let touches_new_body = has_new_lines
+                && new_analysis.blocks.iter().any(|blk| {
+                    !blk.is_import
+                        && ranges_overlap(h.after_start, h.after_end, blk.start_line, blk.end_line)
+                });
+            let touches_old_body = has_old_lines
+                && old_analysis.is_some_and(|old_a| {
+                    old_a.blocks.iter().any(|blk| {
+                        !blk.is_import
+                            && ranges_overlap(
+                                h.before_start,
+                                h.before_end,
+                                blk.start_line,
+                                blk.end_line,
+                            )
+                    })
+                });
+            if touches_new_body || touches_old_body {
+                body_hunks.push(idx);
+            } else {
+                import_hunks.push(idx);
+            }
         } else {
             body_hunks.push(idx);
         }
     }
 
-    if !import_hunks.is_empty() && (!supports_ledger || body_hunks.len() < 2) {
+    if has_import_changes && (!supports_ledger || body_hunks.len() < 2) {
         return HunkGrouping {
             groups: vec![(0..hunks.len()).collect()],
             uses_import_ledger: false,
@@ -1228,7 +1491,7 @@ pub fn group_hunks_import_aware(
 
     HunkGrouping {
         groups: groups.into_iter().map(|g| g.4).collect(),
-        uses_import_ledger: !import_hunks.is_empty(),
+        uses_import_ledger: has_import_changes || !import_hunks.is_empty(),
     }
 }
 

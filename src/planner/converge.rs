@@ -16,7 +16,9 @@ use crate::git::{GitRepo, ResolvedRange};
 use crate::oracle::{
     Diagnostic, Oracle, OracleContext, OracleOutcome, OracleScope, Severity, count_error_signatures,
 };
-use crate::planner::partition::{PlannedSlice, finalize_slices};
+use crate::planner::partition::{
+    PlannedSlice, annotate_slices_with_owners_and_risk, finalize_slices,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConvergenceEvent {
@@ -327,6 +329,7 @@ pub fn converge_and_verify(req: ConvergeRequest<'_>) -> Result<ConvergenceReport
 
     // 3. Finalize slice metadata, materialize every prefix tree SHA, and prove losslessness.
     let mut slices = finalize_slices(dag, raw_slices, &cfg.exclude_from_loc);
+    annotate_slices_with_owners_and_risk(&repo.root, dag, &mut slices);
     let mut cumulative: Vec<usize> = Vec::new();
     let mut last_tree_sha = range.base_tree.clone();
 

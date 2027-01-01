@@ -32,7 +32,13 @@ pub fn extract_referenced_identifiers(lang: Language, code: &str) -> BTreeSet<St
         // Skip line comments (`//` for C-like, `#` for Python).
         if matches!(
             lang,
-            Language::TypeScript | Language::JavaScript | Language::Go | Language::Rust
+            Language::TypeScript
+                | Language::JavaScript
+                | Language::Go
+                | Language::Rust
+                | Language::Java
+                | Language::Kotlin
+                | Language::CSharp
         ) && b == b'/'
             && i + 1 < len
             && bytes[i + 1] == b'/'
@@ -52,7 +58,13 @@ pub fn extract_referenced_identifiers(lang: Language, code: &str) -> BTreeSet<St
         // Skip block comments `/* ... */`.
         if matches!(
             lang,
-            Language::TypeScript | Language::JavaScript | Language::Go | Language::Rust
+            Language::TypeScript
+                | Language::JavaScript
+                | Language::Go
+                | Language::Rust
+                | Language::Java
+                | Language::Kotlin
+                | Language::CSharp
         ) && b == b'/'
             && i + 1 < len
             && bytes[i + 1] == b'*'
@@ -196,7 +208,13 @@ pub fn extract_import_bindings(
             Language::Go => {
                 parse_go_import_bindings(trimmed, &mut bindings);
             }
-            Language::Other => {}
+            Language::Java | Language::Kotlin => {
+                parse_jvm_import_bindings(trimmed, &mut bindings);
+            }
+            Language::CSharp => {
+                parse_csharp_using_bindings(trimmed, &mut bindings);
+            }
+            Language::Schema | Language::Other => {}
         }
     }
 
@@ -472,14 +490,266 @@ fn parse_go_import_bindings(stmt: &str, out: &mut Vec<ImportBinding>) {
     }
 }
 
+fn parse_jvm_import_bindings(stmt: &str, out: &mut Vec<ImportBinding>) {
+    let trimmed = stmt.trim();
+    if trimmed.contains(".*") {
+        out.push(ImportBinding {
+            local_name: String::new(),
+            statement: trimmed.to_string(),
+            is_side_effect: true,
+        });
+        return;
+    }
+    let clean = trimmed.trim_end_matches(';').trim();
+    let local = clean
+        .split_once(" as ")
+        .map(|(_, a)| a.trim())
+        .unwrap_or_else(|| clean.rsplit('.').next().unwrap_or(clean))
+        .to_string();
+    out.push(ImportBinding {
+        local_name: local,
+        statement: trimmed.to_string(),
+        is_side_effect: false,
+    });
+}
+
+fn parse_csharp_using_bindings(stmt: &str, out: &mut Vec<ImportBinding>) {
+    // C# namespace `using Foo.Bar;` brings all types in that namespace into scope, so treat as
+    // side-effect header unless aliased (`using Alias = Foo.Bar;`).
+    let trimmed = stmt.trim();
+    let no_semi = trimmed.trim_end_matches(';').trim();
+    if let Some(after_using) = no_semi
+        .strip_prefix("global using ")
+        .or_else(|| no_semi.strip_prefix("using "))
+        && let Some((alias, _)) = after_using.split_once('=')
+    {
+        out.push(ImportBinding {
+            local_name: alias.trim().to_string(),
+            statement: trimmed.to_string(),
+            is_side_effect: false,
+        });
+        return;
+    }
+    out.push(ImportBinding {
+        local_name: String::new(),
+        statement: trimmed.to_string(),
+        is_side_effect: true,
+    });
+}
+
 /// Detect dominant line ending (`\r\n` vs `\n`) of a text file.
 pub fn detect_eol(text: &str) -> &'static str {
     if text.contains("\r\n") { "\r\n" } else { "\n" }
 }
 
+/// Return the exclusive line index marking the end of mandatory top-of-file preambles that MUST
+/// remain strictly above synthesized imports/uses:
+/// - TS/JS: shebang (`#!`), `"use client"`, `"use server"`, `"use strict"`, `@ts-check` / `@jsxImportSource`
+/// - Python: shebang, `# -*- coding -*-`, module docstring, and `from __future__ import ...`
+/// - Rust: `//!` inner doc comments and `#![...]` inner crate attributes
+/// - Go: `//go:build` / `// +build` build constraints and `package <name>` declaration
+pub fn extract_file_preamble_end(lang: Language, lines: &[&str]) -> usize {
+    match lang {
+        Language::TypeScript | Language::JavaScript => {
+            let mut last_preamble = 0usize;
+            let mut i = 0usize;
+            let mut in_block_comment = false;
+            while i < lines.len() {
+                let t = lines[i].trim();
+                if in_block_comment {
+                    if t.contains("*/") {
+                        in_block_comment = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if t.is_empty() {
+                    i += 1;
+                    continue;
+                }
+                if i == 0 && t.starts_with("#!") {
+                    last_preamble = i + 1;
+                    i += 1;
+                    continue;
+                }
+                if t.starts_with("//") {
+                    if t.contains("@ts-") || t.contains("@jsx") {
+                        last_preamble = i + 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if t.starts_with("/*") {
+                    let has_pragma = t.contains("@jsx") || t.contains("@ts-");
+                    if !t.contains("*/") {
+                        in_block_comment = true;
+                        let mut j = i + 1;
+                        let mut pragma_found = has_pragma;
+                        while j < lines.len() {
+                            if lines[j].contains("@jsx") || lines[j].contains("@ts-") {
+                                pragma_found = true;
+                            }
+                            if lines[j].contains("*/") {
+                                if pragma_found {
+                                    last_preamble = j + 1;
+                                }
+                                in_block_comment = false;
+                                i = j + 1;
+                                break;
+                            }
+                            j += 1;
+                        }
+                        if in_block_comment {
+                            break;
+                        }
+                        continue;
+                    } else if has_pragma {
+                        last_preamble = i + 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+                let directive = t.trim_end_matches(';').trim();
+                if matches!(
+                    directive,
+                    "\"use client\""
+                        | "'use client'"
+                        | "\"use server\""
+                        | "'use server'"
+                        | "\"use strict\""
+                        | "'use strict'"
+                ) {
+                    last_preamble = i + 1;
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            last_preamble
+        }
+        Language::Rust => {
+            let mut last_preamble = 0usize;
+            let mut i = 0usize;
+            let mut attr_bracket_depth = 0i32;
+            while i < lines.len() {
+                let t = lines[i].trim();
+                if attr_bracket_depth > 0 {
+                    attr_bracket_depth +=
+                        t.matches('[').count() as i32 - t.matches(']').count() as i32;
+                    last_preamble = i + 1;
+                    i += 1;
+                    continue;
+                }
+                if t.is_empty() || t.starts_with("//") {
+                    if t.starts_with("//!") {
+                        last_preamble = i + 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if t.starts_with("#![") {
+                    attr_bracket_depth =
+                        t.matches('[').count() as i32 - t.matches(']').count() as i32;
+                    last_preamble = i + 1;
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            last_preamble
+        }
+        Language::Python => {
+            let mut last_preamble = 0usize;
+            let mut i = 0usize;
+            let mut seen_docstring = false;
+            while i < lines.len() {
+                let t = lines[i].trim();
+                if t.is_empty() {
+                    i += 1;
+                    continue;
+                }
+                if i == 0 && t.starts_with("#!") {
+                    last_preamble = i + 1;
+                    i += 1;
+                    continue;
+                }
+                if t.starts_with('#') {
+                    if t.contains("coding:") || t.contains("coding=") {
+                        last_preamble = i + 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if !seen_docstring && (t.starts_with("\"\"\"") || t.starts_with("'''")) {
+                    let delim = &t[..3];
+                    seen_docstring = true;
+                    let rest = &t[3..];
+                    if rest.contains(delim) {
+                        last_preamble = i + 1;
+                        i += 1;
+                    } else {
+                        i += 1;
+                        while i < lines.len() {
+                            if lines[i].contains(delim) {
+                                last_preamble = i + 1;
+                                i += 1;
+                                break;
+                            }
+                            i += 1;
+                        }
+                    }
+                    continue;
+                }
+                if t.starts_with("from __future__ import") {
+                    let mut paren = t.matches('(').count() as i32 - t.matches(')').count() as i32;
+                    last_preamble = i + 1;
+                    i += 1;
+                    while paren > 0 && i < lines.len() {
+                        paren += lines[i].matches('(').count() as i32
+                            - lines[i].matches(')').count() as i32;
+                        last_preamble = i + 1;
+                        i += 1;
+                    }
+                    continue;
+                }
+                break;
+            }
+            last_preamble
+        }
+        Language::Go | Language::Java | Language::Kotlin => {
+            let mut i = 0usize;
+            while i < lines.len() {
+                let t = lines[i].trim();
+                if t.starts_with("package ") {
+                    return i + 1;
+                }
+                i += 1;
+            }
+            0
+        }
+        Language::CSharp => {
+            let mut last = 0usize;
+            for (i, line) in lines.iter().enumerate() {
+                let t = line.trim();
+                if t.is_empty() || t.starts_with("//") {
+                    continue;
+                }
+                if t.starts_with("#nullable") || t.starts_with("#pragma") {
+                    last = i + 1;
+                    continue;
+                }
+                break;
+            }
+            last
+        }
+        Language::Schema | Language::Other => 0,
+    }
+}
+
 /// Synthesize an intermediate modified file when import hunks coexist with split body hunks:
-/// applies only the selected non-import hunks to the body and emits the exact minimal subset of
-/// old + new `ImportBinding`s referenced by the resulting body!
+/// preserves mandatory file preambles (`"use client"`, `#![...]`, `from __future__`, `//go:build` +
+/// `package`), applies only selected non-import hunks to the body, and splices the minimal subset
+/// of old + new `ImportBinding`s referenced by the resulting body!
 pub fn synthesize_modified_with_imports(
     lang: Language,
     before: &str,
@@ -492,6 +762,15 @@ pub fn synthesize_modified_with_imports(
     let eol = detect_eol(after);
     let before_lines = split_lines_exact(before);
     let after_lines = split_lines_exact(after);
+
+    let old_preamble_end = extract_file_preamble_end(lang, &before_lines);
+    let new_preamble_end = extract_file_preamble_end(lang, &after_lines);
+    let preamble_lines = if new_preamble_end > 0 {
+        &after_lines[..new_preamble_end]
+    } else {
+        &before_lines[..old_preamble_end]
+    };
+    let preamble: String = preamble_lines.concat();
 
     let old_import_ranges: Vec<(usize, usize)> = old_analysis
         .blocks
@@ -506,11 +785,15 @@ pub fn synthesize_modified_with_imports(
         .map(|b| (b.start_line, b.end_line))
         .collect();
 
-    let is_old_import_line = |ln: usize| old_import_ranges.iter().any(|&(s, e)| ln >= s && ln < e);
-    let is_new_import_line = |ln: usize| new_import_ranges.iter().any(|&(s, e)| ln >= s && ln < e);
+    let skip_old_line = |ln: usize| {
+        ln < old_preamble_end || old_import_ranges.iter().any(|&(s, e)| ln >= s && ln < e)
+    };
+    let skip_new_line = |ln: usize| {
+        ln < new_preamble_end || new_import_ranges.iter().any(|&(s, e)| ln >= s && ln < e)
+    };
 
     // Synthesize the non-import body by applying only selected non-import hunks onto `before`,
-    // stripping old import lines (they will be rebuilt cleanly from `ImportLedger`).
+    // stripping preamble & old import lines (they are reconstructed cleanly above the body).
     let mut sorted: Vec<&LineHunk> = selected_hunks.iter().collect();
     sorted.sort_by_key(|h| (h.before_start, h.before_end, h.after_start));
 
@@ -523,19 +806,19 @@ pub fn synthesize_modified_with_imports(
         let a_end = hunk.after_end.min(after_lines.len());
 
         for (ln, line) in before_lines.iter().enumerate().take(b_start).skip(cursor) {
-            if !is_old_import_line(ln) {
+            if !skip_old_line(ln) {
                 body.push_str(line);
             }
         }
         for (ln, line) in after_lines.iter().enumerate().take(a_end).skip(a_start) {
-            if !is_new_import_line(ln) {
+            if !skip_new_line(ln) {
                 body.push_str(line);
             }
         }
         cursor = cursor.max(b_end);
     }
     for (ln, line) in before_lines.iter().enumerate().skip(cursor) {
-        if !is_old_import_line(ln) {
+        if !skip_old_line(ln) {
             body.push_str(line);
         }
     }
@@ -550,35 +833,11 @@ pub fn synthesize_modified_with_imports(
         &new_bindings,
         &body_refs,
         include_side_effects,
+        &preamble,
         eol,
     );
 
-    // For Go, the `package <name>` line MUST stay above `import` statements!
-    if lang == Language::Go {
-        let mut out = String::with_capacity(header.len() + body.len() + 16);
-        let mut inserted_imports = false;
-        for line in split_lines_exact(&body) {
-            out.push_str(line);
-            if !inserted_imports && line.trim_start().starts_with("package ") {
-                if !header.is_empty() {
-                    out.push_str(eol);
-                    out.push_str(&header);
-                }
-                inserted_imports = true;
-            }
-        }
-        if !inserted_imports {
-            return format!("{header}{body}").into_bytes();
-        }
-        return out.into_bytes();
-    }
-
-    let body_trimmed = body.trim_start_matches(['\r', '\n']);
-    if header.is_empty() {
-        body.into_bytes()
-    } else {
-        format!("{header}{eol}{body_trimmed}").into_bytes()
-    }
+    assemble_preamble_header_body(&preamble, &header, &body, eol).into_bytes()
 }
 
 /// Synthesize a progressive intermediate slice for a newly added (`FileStatus::Added`) file when
@@ -591,6 +850,8 @@ pub fn synthesize_added_file_blocks(
 ) -> Vec<u8> {
     let eol = detect_eol(after);
     let after_lines = split_lines_exact(after);
+    let preamble_end = extract_file_preamble_end(lang, &after_lines);
+    let preamble: String = after_lines[..preamble_end].concat();
 
     let mut body = String::new();
     let mut sorted_blocks: Vec<usize> = selected_block_indices.to_vec();
@@ -599,8 +860,11 @@ pub fn synthesize_added_file_blocks(
 
     for &bi in &sorted_blocks {
         if let Some(blk) = new_analysis.blocks.get(bi) {
-            let s = blk.start_line.min(after_lines.len());
+            let s = blk.start_line.max(preamble_end).min(after_lines.len());
             let e = blk.end_line.min(after_lines.len());
+            if s >= e {
+                continue;
+            }
             for line in &after_lines[s..e] {
                 body.push_str(line);
             }
@@ -613,26 +877,37 @@ pub fn synthesize_added_file_blocks(
 
     let body_refs = extract_referenced_identifiers(lang, &body);
     let new_bindings = extract_import_bindings(lang, after, new_analysis);
-    let header = build_minimal_import_header(lang, &[], &new_bindings, &body_refs, true, eol);
+    let header =
+        build_minimal_import_header(lang, &[], &new_bindings, &body_refs, true, &preamble, eol);
 
-    let mut preamble = String::new();
-    if lang == Language::Go
-        && let Some(pkg_line) = after_lines
-            .iter()
-            .find(|l| l.trim_start().starts_with("package "))
-    {
-        preamble.push_str(pkg_line);
-        preamble.push_str(eol);
+    assemble_preamble_header_body(&preamble, &header, &body, eol).into_bytes()
+}
+
+fn assemble_preamble_header_body(preamble: &str, header: &str, body: &str, eol: &str) -> String {
+    let mut out = String::with_capacity(preamble.len() + header.len() + body.len() + 16);
+    if !preamble.is_empty() {
+        out.push_str(preamble);
+        if !preamble.ends_with('\n') {
+            out.push_str(eol);
+        }
+        if !header.is_empty() || !body.trim().is_empty() {
+            out.push_str(eol);
+        }
     }
-
-    let mut out = String::with_capacity(preamble.len() + header.len() + body.len() + 8);
-    out.push_str(&preamble);
     if !header.is_empty() {
-        out.push_str(&header);
+        out.push_str(header);
+        if !header.ends_with('\n') {
+            out.push_str(eol);
+        }
         out.push_str(eol);
     }
-    out.push_str(&body);
-    out.into_bytes()
+    let body_trimmed = if preamble.is_empty() && header.is_empty() {
+        body
+    } else {
+        body.trim_start_matches(['\r', '\n'])
+    };
+    out.push_str(body_trimmed);
+    out
 }
 
 fn build_minimal_import_header(
@@ -641,6 +916,7 @@ fn build_minimal_import_header(
     new_bindings: &[ImportBinding],
     body_refs: &BTreeSet<String>,
     include_side_effects: bool,
+    preamble: &str,
     eol: &str,
 ) -> String {
     let mut emitted_locals: BTreeSet<String> = BTreeSet::new();
@@ -649,6 +925,14 @@ fn build_minimal_import_header(
 
     // Prefer new bindings first for any identifier referenced in the synthesized body.
     for b in new_bindings {
+        // Avoid duplicating `from __future__ import ...` already preserved inside `preamble`.
+        if b.statement
+            .trim_start()
+            .starts_with("from __future__ import")
+            && preamble.contains(b.statement.trim())
+        {
+            continue;
+        }
         let needed = (b.is_side_effect && include_side_effects)
             || (!b.local_name.is_empty() && body_refs.contains(&b.local_name));
         if needed && emitted_stmts.insert(b.statement.clone()) {
@@ -661,6 +945,13 @@ fn build_minimal_import_header(
 
     // Retain any old bindings still referenced by untouched V0 blocks unless shadowed by a new one.
     for b in old_bindings {
+        if b.statement
+            .trim_start()
+            .starts_with("from __future__ import")
+            && preamble.contains(b.statement.trim())
+        {
+            continue;
+        }
         if !b.local_name.is_empty() && emitted_locals.contains(&b.local_name) {
             continue;
         }

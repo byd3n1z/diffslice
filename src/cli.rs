@@ -45,8 +45,20 @@ pub enum Commands {
     /// Verify that an existing sequence of Git branches/commits descends linearly and compiles at every layer.
     Verify(VerifyArgs),
 
-    /// Atomically undo the last `diffslice apply` ref changes recorded in `.git/diffslice/last-apply.json`.
+    /// Atomically undo the last `diffslice apply`, `restack`, or `absorb` ref changes recorded in `.git/diffslice/last-apply.json`.
     Undo(UndoArgs),
+
+    /// Rebase an active stack onto an updated base or amended lower branch, verifying every layer with compiler oracles.
+    Restack(RestackArgs),
+
+    /// Route uncommitted or staged working-tree review fixes into the exact owning stack layer and rebase upper slices cleanly.
+    Absorb(AbsorbArgs),
+
+    /// Launch the interactive Ratatui terminal studio to inspect diffs, move units within DAG bounds, rename commits, verify, and apply.
+    Tui(TuiArgs),
+
+    /// Run DiffSlice's built-in stdio JSON-RPC 2.0 Model Context Protocol (MCP) server for Cursor, VS Code, Zed, and Claude Desktop.
+    Mcp,
 
     /// Inspect why files/units were grouped or ordered together, detect dependency cycles, and export Mermaid/DOT graphs.
     Explain(ExplainArgs),
@@ -57,7 +69,7 @@ pub enum Commands {
     /// Generate shell completion scripts for bash, zsh, fish, powershell, or elvish.
     Completions(CompletionsArgs),
 
-    /// Install a `SKILL.md` runbook for Claude Code and/or Codex CLI.
+    /// Install a `SKILL.md` runbook or IDE MCP config (`claude`, `codex`, `cursor`, `vscode`, `zed`, `claude-desktop`).
     InitSkill(InitSkillArgs),
 }
 
@@ -126,6 +138,14 @@ pub struct SharedSliceArgs {
     #[arg(long)]
     pub jobs: Option<usize>,
 
+    /// Softly separate slices by `.github/CODEOWNERS` ownership to avoid mixing unrelated review teams.
+    #[arg(long, overrides_with = "no_respect_codeowners")]
+    pub respect_codeowners: bool,
+
+    /// Disable CODEOWNERS tie-breaking (overrides `respect_codeowners = true` in `.diffslice.toml`).
+    #[arg(long, overrides_with = "respect_codeowners")]
+    pub no_respect_codeowners: bool,
+
     /// Wall-clock timeout in seconds per oracle invocation (`0` disables timeout; default: 120).
     #[arg(long)]
     pub oracle_timeout: Option<u64>,
@@ -167,6 +187,11 @@ impl SharedSliceArgs {
         if let Some(j) = self.jobs {
             cfg.jobs = j.max(1);
         }
+        if self.respect_codeowners {
+            cfg.respect_codeowners = true;
+        } else if self.no_respect_codeowners {
+            cfg.respect_codeowners = false;
+        }
         if let Some(t) = self.oracle_timeout {
             cfg.oracle_timeout_secs = t;
         }
@@ -184,6 +209,10 @@ pub struct PlanArgs {
     /// Output presentation format (`text`, `json`, or `github-comment` for sticky PR comments).
     #[arg(long, value_enum)]
     pub format: Option<PlanFormat>,
+
+    /// Open the interactive Ratatui TUI studio to inspect/reorder slices before saving or exiting.
+    #[arg(short, long)]
+    pub interactive: bool,
 
     /// Save the verified plan to a JSON file that can be edited and passed to `apply --from-plan`.
     #[arg(long)]
@@ -291,6 +320,100 @@ pub struct UndoArgs {
     /// Revert even if emitted branches were moved manually after `diffslice apply`.
     #[arg(short, long)]
     pub force: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RestackArgs {
+    /// Explicit ordered stack branches to restack (auto-discovers from last-apply / `--prefix` if omitted).
+    pub layers: Vec<String>,
+
+    /// Branch prefix to discover stack branches (defaults to `.diffslice.toml` `branch_prefix` or `slice`).
+    #[arg(long)]
+    pub prefix: Option<String>,
+
+    /// New base commit/branch to replay the stack onto (defaults to layer 1's current parent).
+    #[arg(long)]
+    pub onto: Option<String>,
+
+    /// Custom verification command overriding auto-detected language oracles.
+    #[arg(long)]
+    pub verify_cmd: Option<String>,
+
+    /// Skip compiler-oracle verification of rebased layers.
+    #[arg(long)]
+    pub no_verify: bool,
+
+    /// Preview rebased commit SHAs without updating any local branch refs.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// GPG/SSH-sign rebased commits (`-S`).
+    #[arg(short = 'S', long, overrides_with = "no_gpg_sign")]
+    pub gpg_sign: bool,
+
+    /// Disable GPG/SSH signing even if `commit.gpgsign = true`.
+    #[arg(long, overrides_with = "gpg_sign")]
+    pub no_gpg_sign: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct AbsorbArgs {
+    /// Explicit ordered stack branches to absorb into (auto-discovers from last-apply / `--prefix` if omitted).
+    pub layers: Vec<String>,
+
+    /// Branch prefix to discover active stack branches.
+    #[arg(long)]
+    pub prefix: Option<String>,
+
+    /// Absorb only staged changes currently in the Git index.
+    #[arg(long)]
+    pub staged: bool,
+
+    /// Exclude untracked files when absorbing uncommitted changes.
+    #[arg(long)]
+    pub no_untracked: bool,
+
+    /// Exclude matching paths or suffixes. Repeatable.
+    #[arg(long = "exclude")]
+    pub excludes: Vec<String>,
+
+    /// Custom verification command overriding auto-detected language oracles.
+    #[arg(long)]
+    pub verify_cmd: Option<String>,
+
+    /// Skip compiler-oracle verification of absorbed layers.
+    #[arg(long)]
+    pub no_verify: bool,
+
+    /// Preview routing assignments and new commit SHAs without modifying refs.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// GPG/SSH-sign amended/rebased commits (`-S`).
+    #[arg(short = 'S', long, overrides_with = "no_gpg_sign")]
+    pub gpg_sign: bool,
+
+    /// Disable GPG/SSH signing.
+    #[arg(long, overrides_with = "gpg_sign")]
+    pub no_gpg_sign: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct TuiArgs {
+    #[command(flatten)]
+    pub shared: SharedSliceArgs,
+
+    /// Emit mode used if you press Enter inside the TUI to apply the stack immediately.
+    #[arg(long, value_enum, default_value_t = EmitMode::GitStack)]
+    pub emit: EmitMode,
+
+    /// Branch prefix when applying from the TUI.
+    #[arg(long)]
+    pub prefix: Option<String>,
+
+    /// Save the edited TUI plan to a JSON file on exit/confirm.
+    #[arg(long)]
+    pub save_plan: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]

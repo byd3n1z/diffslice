@@ -1,4 +1,5 @@
 pub mod custom;
+pub mod enterprise;
 pub mod python;
 pub mod rust;
 pub mod typescript;
@@ -17,6 +18,7 @@ use crate::analysis::ast::Language;
 use crate::config::RuntimeConfig;
 use crate::error::{DiffSliceError, Result};
 use crate::oracle::custom::CustomOracle;
+use crate::oracle::enterprise::{DotnetOracle, JvmOracle};
 use crate::oracle::python::PythonOracle;
 use crate::oracle::rust::RustOracle;
 use crate::oracle::typescript::TypeScriptOracle;
@@ -245,6 +247,22 @@ pub fn select_oracles(
         notes.extend(rust_notes);
     }
 
+    if effective_langs.contains(&Language::Java) || effective_langs.contains(&Language::Kotlin) {
+        let (jvm_oracle, jvm_notes) = JvmOracle::detect(repo_root, changed_paths);
+        if let Some(jo) = jvm_oracle {
+            oracles.push(Box::new(jo));
+        }
+        notes.extend(jvm_notes);
+    }
+
+    if effective_langs.contains(&Language::CSharp) {
+        let (dotnet_oracle, dotnet_notes) = DotnetOracle::detect(repo_root);
+        if let Some(dn) = dotnet_oracle {
+            oracles.push(Box::new(dn));
+        }
+        notes.extend(dotnet_notes);
+    }
+
     if oracles.is_empty() {
         notes.push(
             "No external compiler/type-checker oracle detected; slices will be verified by pure-Rust AST & lossless tree checks (`STATIC`). Pass `--verify-cmd \"<cmd>\"` for full compiler gating."
@@ -269,6 +287,12 @@ fn configured_oracle_matches(
                 Language::Python => low == "py" || low == "python",
                 Language::Go => low == "go" || low == "golang",
                 Language::Rust => low == "rs" || low == "rust",
+                Language::Java => low == "java" || low == "jvm",
+                Language::Kotlin => low == "kt" || low == "kotlin" || low == "jvm",
+                Language::CSharp => low == "cs" || low == "csharp" || low == "dotnet",
+                Language::Schema => {
+                    low == "proto" || low == "prisma" || low == "graphql" || low == "schema"
+                }
                 Language::Other => false,
             })
         });

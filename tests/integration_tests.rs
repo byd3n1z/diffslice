@@ -2442,3 +2442,608 @@ fn rust_import_ledger_splits_modified_rust_file_cleanly() {
         git(root, &["rev-parse", "HEAD^{tree}"])
     );
 }
+
+#[test]
+fn restack_rebases_upper_layers_onto_updated_main_and_supports_undo() {
+    let tmp = init_repo();
+    let root = tmp.path();
+
+    write_file(root, "README.md", b"# base\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "base"]);
+
+    git(root, &["checkout", "-b", "feat/restack"]);
+    write_file(root, "src/types/model.ts", b"export type Id = string;\n");
+    write_file(
+        root,
+        "src/core/calc.ts",
+        b"import { Id } from '../types/model';\nexport const fmt = (i: Id) => i;\n",
+    );
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "add stack"]);
+
+    let (ca, outa, erra) = run_diffslice(
+        root,
+        &[
+            "--json",
+            "apply",
+            "main..HEAD",
+            "--no-verify",
+            "--max-loc",
+            "2",
+            "--prefix",
+            "slice/rs",
+        ],
+    );
+    assert_eq!(ca, 0, "stderr: {erra}");
+    let va: Value = serde_json::from_str(&outa).unwrap();
+    let b1 = va["emit"]["layers"][0]["branch"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let b2 = va["emit"]["layers"][1]["branch"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let old_b2_sha = git(root, &["rev-parse", &b2]);
+
+    // Advance `main` with a non-conflicting upstream commit!
+    git(root, &["checkout", "main"]);
+    write_file(root, "UPSTREAM.md", b"teammate commit\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "upstream advance"]);
+    let new_main_sha = git(root, &["rev-parse", "main"]);
+
+    // Restack onto updated `main`!
+    let (cr, outr, errr) = run_diffslice(
+        root,
+        &[
+            "--json",
+            "restack",
+            "--prefix",
+            "slice/rs",
+            "--onto",
+            "main",
+            "--no-verify",
+        ],
+    );
+    assert_eq!(cr, 0, "restack stderr: {errr}");
+    let vr: Value = serde_json::from_str(&outr).unwrap();
+    assert_eq!(vr["layers"][0]["status"], "rebased");
+    assert_eq!(vr["layers"][1]["status"], "rebased");
+
+    // Verify rebased b1 descends from new main and contains UPSTREAM.md + model.ts!
+    assert_eq!(git(root, &["rev-parse", &format!("{b1}^")]), new_main_sha);
+    assert!(git(root, &["show", &format!("{b2}:UPSTREAM.md")]).contains("teammate"));
+
+    // `diffslice undo` atomically restores old_b2_sha!
+    let (cu, _, erru) = run_diffslice(root, &["undo"]);
+    assert_eq!(cu, 0, "undo stderr: {erru}");
+    assert_eq!(git(root, &["rev-parse", &b2]), old_b2_sha);
+}
+
+#[test]
+fn absorb_routes_uncommitted_review_fix_into_owning_slice_and_verifies_losslessly() {
+    let tmp = init_repo();
+    let root = tmp.path();
+
+    write_file(root, "README.md", b"# base\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "base"]);
+
+    git(root, &["checkout", "-b", "feat/absorb"]);
+    write_file(
+        root,
+        "src/types/invoice.ts",
+        b"export interface Invoice { total: number; }\n",
+    );
+    write_file(
+        root,
+        "src/core/calc.ts",
+        b"import { Invoice } from '../types/invoice';\nexport const tax = (i: Invoice) => i.total * 0.1;\n",
+    );
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "add invoice stack"]);
+
+    let (ca, outa, erra) = run_diffslice(
+        root,
+        &[
+            "--json",
+            "apply",
+            "main..HEAD",
+            "--no-verify",
+            "--max-loc",
+            "2",
+            "--prefix",
+            "slice/abs",
+        ],
+    );
+    assert_eq!(ca, 0, "stderr: {erra}");
+    let va: Value = serde_json::from_str(&outa).unwrap();
+    let b1 = va["emit"]["layers"][0]["branch"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let b2 = va["emit"]["layers"][1]["branch"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let b2_sha = git(root, &["rev-parse", &b2]);
+
+    // Detach at top stack commit and make a review fix to `src/types/invoice.ts` (owned by b1!).
+    git(root, &["checkout", "--detach", &b2_sha]);
+    write_file(
+        root,
+        "src/types/invoice.ts",
+        b"export interface Invoice { total: number; currency: string; }\n",
+    );
+
+    let (cb, outb, errb) = run_diffslice(
+        root,
+        &["--json", "absorb", "--prefix", "slice/abs", "--no-verify"],
+    );
+    assert_eq!(cb, 0, "absorb stderr: {errb}");
+    let vb: Value = serde_json::from_str(&outb).unwrap();
+    assert_eq!(vb["lossless_verified"], true);
+    assert_eq!(vb["assignments"][0]["target_branch"], b1);
+    assert_eq!(vb["layers"][0]["status"], "absorbed");
+    assert_eq!(vb["layers"][1]["status"], "rebased");
+
+    let b1_src = git(root, &["show", &format!("{b1}:src/types/invoice.ts")]);
+    assert!(
+        b1_src.contains("currency: string"),
+        "fix must land in slice #1:\n{b1_src}"
+    );
+    let b2_src = git(root, &["show", &format!("{b2}:src/types/invoice.ts")]);
+    assert!(
+        b2_src.contains("currency: string"),
+        "slice #2 must inherit fix:\n{b2_src}"
+    );
+}
+
+#[test]
+fn mcp_stdio_end_to_end_initialize_plan_and_confirm_guard() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let tmp = init_repo();
+    let root = tmp.path();
+
+    write_file(root, "README.md", b"# mcp\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "base"]);
+
+    git(root, &["checkout", "-b", "feat/mcp"]);
+    write_file(
+        root,
+        "src/types/u.ts",
+        b"export interface U { id: number; }\n",
+    );
+    write_file(
+        root,
+        "src/core/use_u.ts",
+        b"import { U } from '../types/u';\nexport const getId = (u: U) => u.id;\n",
+    );
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "add u"]);
+
+    let repo_json = serde_json::to_string(&root.to_string_lossy().to_string()).unwrap();
+    let requests = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}\n\
+         {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}\n\
+         {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"diffslice_plan\",\"arguments\":{{\"repo\":{repo_json},\"range\":\"main..HEAD\",\"no_verify\":true,\"max_loc\":2}}}}}}\n\
+         {{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"diffslice_apply\",\"arguments\":{{\"repo\":{repo_json},\"range\":\"main..HEAD\",\"no_verify\":true}}}}}}\n"
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_diffslice"))
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn diffslice mcp");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(requests.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "mcp stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let responses: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid JSON-RPC line"))
+        .collect();
+    assert_eq!(responses.len(), 3);
+    assert_eq!(responses[0]["result"]["serverInfo"]["name"], "diffslice");
+    assert_eq!(responses[1]["result"]["isError"], false);
+    let plan_text = responses[1]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let plan_v: Value = serde_json::from_str(plan_text).unwrap();
+    assert_eq!(plan_v["report"]["lossless_verified"], true);
+    assert_eq!(plan_v["report"]["slices"].as_array().unwrap().len(), 2);
+    // Applying without `confirm: true` must be blocked cleanly!
+    assert_eq!(responses[2]["result"]["isError"], true);
+}
+
+#[test]
+fn gerrit_change_id_and_graphite_jj_bitbucket_dry_run_emitters() {
+    let tmp = init_repo();
+    let root = tmp.path();
+
+    write_file(root, "README.md", b"# forges\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "base"]);
+
+    git(root, &["checkout", "-b", "feat/forges"]);
+    write_file(root, "src/types/a.ts", b"export type A = number;\n");
+    write_file(
+        root,
+        "src/core/b.ts",
+        b"import { A } from '../types/a';\nexport const b: A = 2;\n",
+    );
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "add stack"]);
+
+    // 1. Gerrit emits deterministic Change-Id trailers on every commit!
+    let (cg, outg, errg) = run_diffslice(
+        root,
+        &[
+            "--json",
+            "apply",
+            "main..HEAD",
+            "--no-verify",
+            "--max-loc",
+            "2",
+            "--emit",
+            "gerrit",
+            "--branch",
+            "feat/gerrit-chain",
+        ],
+    );
+    assert_eq!(cg, 0, "gerrit stderr: {errg}");
+    let vg: Value = serde_json::from_str(&outg).unwrap();
+    assert_eq!(vg["emit"]["mode"], "gerrit");
+    let log_msg = git(root, &["log", "-1", "--pretty=%B", "feat/gerrit-chain"]);
+    assert!(
+        log_msg.contains("Change-Id: I"),
+        "missing Change-Id:\n{log_msg}"
+    );
+
+    // 2. Dry-run checks for graphite, jj, and bitbucket emitters.
+    for (mode, expected_cmd) in [
+        ("graphite", "gt track"),
+        ("jj", "jj git import"),
+        ("bitbucket", "bkt pr create"),
+    ] {
+        let (c, out, err) = run_diffslice(
+            root,
+            &[
+                "--json",
+                "apply",
+                "main..HEAD",
+                "--no-verify",
+                "--max-loc",
+                "2",
+                "--emit",
+                mode,
+                "--dry-run",
+            ],
+        );
+        assert_eq!(c, 0, "mode={mode} stderr: {err}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let steps = v["emit"]["next_steps"].as_array().unwrap();
+        assert!(
+            steps
+                .iter()
+                .any(|s| s.as_str().unwrap_or("").contains(expected_cmd)),
+            "mode={mode} missing `{expected_cmd}` in {out}"
+        );
+    }
+}
+
+#[test]
+fn codeowners_respect_separates_teams_and_scores_high_risk_slices() {
+    let tmp = init_repo();
+    let root = tmp.path();
+
+    write_file(
+        root,
+        ".github/CODEOWNERS",
+        b"/src/billing/ @acme/billing\n/src/orders/ @acme/orders\n/src/auth/ @acme/security\n",
+    );
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "base with codeowners"]);
+
+    git(root, &["checkout", "-b", "feat/owners"]);
+    write_file(
+        root,
+        "src/billing/calc.ts",
+        b"export const calc = () => 1;\n",
+    );
+    write_file(
+        root,
+        "src/orders/ship.ts",
+        b"export const ship = () => 2;\n",
+    );
+    write_file(
+        root,
+        "src/auth/token.ts",
+        b"export const verifyJwt = (s: string) => s.length > 0;\n",
+    );
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "three team-owned modules"]);
+
+    // Generous `--max-loc 500`, yet `--respect-codeowners` must separate the 3 owning teams!
+    let (code, stdout, stderr) = run_diffslice(
+        root,
+        &[
+            "--json",
+            "plan",
+            "main..HEAD",
+            "--no-verify",
+            "--max-loc",
+            "500",
+            "--respect-codeowners",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    let slices = v["report"]["slices"].as_array().unwrap();
+    assert_eq!(
+        slices.len(),
+        3,
+        "CODEOWNERS separation should produce 3 team slices: {stdout}"
+    );
+    let auth_slice = slices
+        .iter()
+        .find(|s| {
+            s["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f.as_str() == Some("src/auth/token.ts"))
+        })
+        .unwrap();
+    assert_eq!(auth_slice["owners"], serde_json::json!(["@acme/security"]));
+    assert_ne!(
+        auth_slice["risk"]["level"], "low",
+        "auth path must elevate risk score: {auth_slice}"
+    );
+}
+
+#[test]
+fn java_and_kotlin_package_import_graph_orders_models_before_service() {
+    let tmp = init_repo();
+    let root = tmp.path();
+
+    write_file(root, "README.md", b"# jvm\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "base"]);
+
+    git(root, &["checkout", "-b", "feat/jvm"]);
+    write_file(
+        root,
+        "src/main/java/com/acme/models/Invoice.java",
+        b"package com.acme.models;\n\npublic record Invoice(long subtotalCents) {}\n",
+    );
+    write_file(
+        root,
+        "src/main/java/com/acme/billing/TaxService.java",
+        b"package com.acme.billing;\n\nimport com.acme.models.Invoice;\n\npublic class TaxService {\n    public long compute(Invoice inv) { return inv.subtotalCents() / 5; }\n}\n",
+    );
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "add java model and service"]);
+
+    let (code, stdout, stderr) = run_diffslice(
+        root,
+        &[
+            "--json",
+            "plan",
+            "main..HEAD",
+            "--no-verify",
+            "--max-loc",
+            "4",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(
+        v["graph_edges"].as_u64().unwrap() >= 1,
+        "expected JVM import edge: {stdout}"
+    );
+    let slices = v["report"]["slices"].as_array().unwrap();
+    let pos = |p: &str| {
+        slices
+            .iter()
+            .position(|s| {
+                s["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|f| f.as_str() == Some(p))
+            })
+            .unwrap()
+    };
+    assert!(
+        pos("src/main/java/com/acme/models/Invoice.java")
+            <= pos("src/main/java/com/acme/billing/TaxService.java")
+    );
+}
+
+#[test]
+fn csharp_csproj_project_reference_and_using_graph() {
+    let tmp = init_repo();
+    let root = tmp.path();
+
+    write_file(
+        root,
+        "Core/Core.csproj",
+        b"<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n",
+    );
+    write_file(
+        root,
+        "Api/Api.csproj",
+        b"<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><ProjectReference Include=\"../Core/Core.csproj\" /></ItemGroup></Project>\n",
+    );
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "base dotnet"]);
+
+    git(root, &["checkout", "-b", "feat/dotnet"]);
+    write_file(
+        root,
+        "Core/Invoice.cs",
+        b"namespace Acme.Core;\n\npublic record Invoice(decimal Total);\n",
+    );
+    write_file(
+        root,
+        "Api/BillingController.cs",
+        b"using Acme.Core;\n\nnamespace Acme.Api;\n\npublic class BillingController {\n    public decimal Tax(Invoice inv) => inv.Total * 0.2m;\n}\n",
+    );
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "add csharp stack"]);
+
+    let (code, stdout, stderr) = run_diffslice(
+        root,
+        &[
+            "--json",
+            "plan",
+            "main..HEAD",
+            "--no-verify",
+            "--max-loc",
+            "4",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(
+        v["graph_edges"].as_u64().unwrap() >= 1,
+        "expected C# using/csproj edge: {stdout}"
+    );
+    let slices = v["report"]["slices"].as_array().unwrap();
+    let pos = |p: &str| {
+        slices
+            .iter()
+            .position(|s| {
+                s["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|f| f.as_str() == Some(p))
+            })
+            .unwrap()
+    };
+    assert!(pos("Core/Invoice.cs") <= pos("Api/BillingController.cs"));
+}
+
+#[test]
+fn schema_prisma_and_proto_codegen_edges_order_schemas_first() {
+    let tmp = init_repo();
+    let root = tmp.path();
+
+    write_file(root, "README.md", b"# schemas\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "base"]);
+
+    git(root, &["checkout", "-b", "feat/schemas"]);
+    write_file(
+        root,
+        "prisma/schema.prisma",
+        b"model Invoice {\n  id String @id\n}\n",
+    );
+    write_file(
+        root,
+        "src/db/repo.ts",
+        b"import { PrismaClient } from '@prisma/client';\nexport const db = new PrismaClient();\n",
+    );
+    write_file(
+        root,
+        "proto/money.proto",
+        b"syntax = \"proto3\";\nmessage Money { int64 cents = 1; }\n",
+    );
+    write_file(
+        root,
+        "proto/billing.proto",
+        b"syntax = \"proto3\";\nimport \"money.proto\";\nmessage Bill { Money total = 1; }\n",
+    );
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "add prisma + proto schemas"]);
+
+    let (code, stdout, stderr) =
+        run_diffslice(root, &["--json", "explain", "main..HEAD", "--max-loc", "4"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(
+        v["total_edges"].as_u64().unwrap() >= 2,
+        "expected schema edges: {stdout}"
+    );
+    let repo_unit = v["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["path"].as_str() == Some("src/db/repo.ts"))
+        .unwrap();
+    assert!(
+        repo_unit["depends_on"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["kind"].as_str() == Some("schema-codegen")),
+        "expected schema-codegen edge from schema.prisma: {stdout}"
+    );
+}
+
+#[test]
+fn init_skill_generates_cursor_and_vscode_mcp_configs() {
+    let tmp = init_repo();
+    let root = tmp.path();
+
+    write_file(root, "README.md", b"# ide\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "base"]);
+
+    let (code, _out, err) = run_diffslice(root, &["init-skill", "--target", "cursor,vscode"]);
+    assert_eq!(code, 0, "stderr: {err}");
+    let cursor_cfg = fs::read_to_string(root.join(".cursor/mcp.json")).unwrap();
+    let vscode_cfg = fs::read_to_string(root.join(".vscode/mcp.json")).unwrap();
+    assert!(cursor_cfg.contains("\"mcpServers\"") && cursor_cfg.contains("\"mcp\""));
+    assert!(vscode_cfg.contains("\"servers\"") && vscode_cfg.contains("\"mcp\""));
+}
+
+#[test]
+fn git_overlay_fs_does_not_leak_dirty_host_files_on_unchecked_out_branch() {
+    let tmp = init_repo();
+    let root = tmp.path();
+
+    write_file(root, "README.md", b"# iso\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "base"]);
+
+    git(root, &["checkout", "-b", "feat/clean-branch"]);
+    write_file(
+        root,
+        "src/app.ts",
+        b"import { ghost } from './ghost';\nexport const x = ghost;\n",
+    );
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "branch without ghost"]);
+
+    // Switch back to `main` and create an untracked `src/ghost.ts` on disk ONLY!
+    git(root, &["checkout", "main"]);
+    write_file(root, "src/ghost.ts", b"export const ghost = 1;\n");
+
+    let (code, stdout, stderr) =
+        run_diffslice(root, &["--json", "explain", "main..feat/clean-branch"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        v["total_edges"], 0,
+        "dirty host working tree must not leak edges into unchecked-out branch: {stdout}"
+    );
+}

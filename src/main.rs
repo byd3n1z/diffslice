@@ -7,13 +7,17 @@ use clap::{CommandFactory, Parser};
 
 use diffslice::analysis::ast::Language;
 use diffslice::analysis::graph::DependencyGraph;
-use diffslice::cli::{ApplyArgs, Cli, Commands, ExplainArgs, PlanFormat, VerifyArgs};
+use diffslice::cli::{
+    AbsorbArgs, ApplyArgs, Cli, Commands, ExplainArgs, PlanFormat, RestackArgs, TuiArgs, VerifyArgs,
+};
 use diffslice::config::{RepoConfig, RuntimeConfig};
 use diffslice::emit::commits::emit_commits;
+use diffslice::emit::forges::{emit_bitbucket, emit_gerrit, emit_graphite, emit_jj};
 use diffslice::emit::gh_stack::emit_gh_stack;
 use diffslice::emit::git_stack::emit_git_stack;
 use diffslice::emit::glab_stack::emit_glab_stack;
 use diffslice::emit::narrative::render_github_pr_comment;
+use diffslice::emit::restack::{RestackOptions, run_restack};
 use diffslice::emit::skill::{skill_markdown, write_agent_skills};
 use diffslice::emit::{EmitMode, EmitOptions, run_clean, run_undo};
 use diffslice::error::{DiffSliceError, Result};
@@ -25,13 +29,17 @@ use diffslice::git::diff::extract_file_diffs;
 use diffslice::git::synth::{PrefixState, verify_lossless_tree, write_prefix_tree};
 use diffslice::git::worktree::{ScratchWorktree, check_interrupted, install_ctrlc_handler};
 use diffslice::git::{GitRepo, RangeOptions};
+use diffslice::mcp::run_mcp_stdio_server;
 use diffslice::oracle::{OracleContext, Severity, count_error_signatures, select_oracles};
 use diffslice::output::{
-    PlanOutput, SavedPlan, VerifyLayerStatus, VerifyOutput, print_clean_human, print_plan_human,
-    print_undo_human, print_verify_human,
+    PlanOutput, SavedPlan, VerifyLayerStatus, VerifyOutput, print_absorb_human, print_clean_human,
+    print_plan_human, print_restack_human, print_undo_human, print_verify_human,
 };
+use diffslice::planner::absorb::{AbsorbOptions, run_absorb};
 use diffslice::planner::converge::{ConvergeRequest, converge_and_verify};
-use diffslice::planner::partition::initial_partition;
+use diffslice::planner::partition::{
+    annotate_slices_with_owners_and_risk, initial_partition_with_owners,
+};
 
 fn main() -> ExitCode {
     install_ctrlc_handler();
@@ -56,7 +64,10 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    // Allow `completions`, `init-skill --print`, and `init-skill --global` to work outside a Git repo.
+    // Commands that work outside any Git repository.
+    if matches!(cli.command, Commands::Mcp) {
+        return run_mcp_stdio_server();
+    }
     if let Commands::Completions(ref args) = cli.command {
         let mut cmd = Cli::command();
         clap_complete::generate(args.shell, &mut cmd, "diffslice", &mut io::stdout());
@@ -98,10 +109,10 @@ fn run(cli: Cli) -> Result<()> {
             let file_diffs = extract_file_diffs(&repo, &range.base_tree, &range.target_tree)?;
             let changed_paths: Vec<String> = file_diffs.iter().map(|f| f.path.clone()).collect();
             let dag = DependencyGraph::build(&repo, &range, &file_diffs, &cfg);
-            let initial = initial_partition(&dag, &cfg);
+            let initial = initial_partition_with_owners(&repo.root, &dag, &cfg);
             let (oracles, notes) =
                 select_oracles(&repo.root, &dag.detected_languages, &changed_paths, &cfg);
-            let report = converge_and_verify(ConvergeRequest {
+            let mut report = converge_and_verify(ConvergeRequest {
                 repo: &repo,
                 range: &range,
                 file_diffs: &file_diffs,
@@ -112,23 +123,21 @@ fn run(cli: Cli) -> Result<()> {
                 cfg: &cfg,
             })?;
 
+            if args.interactive {
+                report.slices = run_tui_session(
+                    &repo,
+                    &range,
+                    &file_diffs,
+                    &dag,
+                    report.slices,
+                    &oracles,
+                    &cfg,
+                )?
+                .1;
+            }
+
             if let Some(save_path) = &args.save_plan {
-                let saved = SavedPlan {
-                    schema_version: 1,
-                    range: range.clone(),
-                    total_files: file_diffs.len(),
-                    total_units: dag.units.len(),
-                    graph_edges: dag.edge_count,
-                    report: report.clone(),
-                };
-                if let Some(parent) = save_path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let raw = serde_json::to_string_pretty(&saved)
-                    .map_err(|e| DiffSliceError::Environment(e.to_string()))?;
-                std::fs::write(save_path, raw)?;
+                write_saved_plan(save_path, &range, file_diffs.len(), &dag, &report)?;
             }
 
             let out = PlanOutput {
@@ -182,6 +191,12 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
 
+        Commands::Restack(args) => run_restack_cmd(&repo, repo_cfg.into_runtime(), args, cli.json),
+
+        Commands::Absorb(args) => run_absorb_cmd(&repo, repo_cfg.into_runtime(), args, cli.json),
+
+        Commands::Tui(args) => run_tui_cmd(&repo, repo_cfg.into_runtime(), args, cli.json),
+
         Commands::Explain(args) => run_explain(&repo, repo_cfg.into_runtime(), args, cli.json),
 
         Commands::Clean(args) => {
@@ -206,7 +221,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
 
-        Commands::Completions(_) => unreachable!("handled prior to repo discovery"),
+        Commands::Mcp | Commands::Completions(_) => unreachable!("handled prior to repo discovery"),
 
         Commands::InitSkill(args) => {
             let targets = parse_targets(&args.target);
@@ -214,6 +229,258 @@ fn run(cli: Cli) -> Result<()> {
             emit_init_skill_output(&paths, cli.json)
         }
     }
+}
+
+fn write_saved_plan(
+    save_path: &PathBuf,
+    range: &diffslice::git::ResolvedRange,
+    total_files: usize,
+    dag: &DependencyGraph,
+    report: &diffslice::planner::converge::ConvergenceReport,
+) -> Result<()> {
+    let saved = SavedPlan {
+        schema_version: 1,
+        range: range.clone(),
+        total_files,
+        total_units: dag.units.len(),
+        graph_edges: dag.edge_count,
+        report: report.clone(),
+    };
+    if let Some(parent) = save_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let raw = serde_json::to_string_pretty(&saved)
+        .map_err(|e| DiffSliceError::Environment(e.to_string()))?;
+    std::fs::write(save_path, raw)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_tui_session(
+    repo: &GitRepo,
+    range: &diffslice::git::ResolvedRange,
+    file_diffs: &[diffslice::git::diff::FileDiff],
+    dag: &DependencyGraph,
+    slices: Vec<diffslice::planner::partition::PlannedSlice>,
+    oracles: &[Box<dyn diffslice::oracle::Oracle>],
+    cfg: &RuntimeConfig,
+) -> Result<(bool, Vec<diffslice::planner::partition::PlannedSlice>)> {
+    #[cfg(feature = "tui")]
+    {
+        let (outcome, edited) = diffslice::tui::run_interactive_tui(
+            repo, range, file_diffs, dag, slices, oracles, cfg,
+        )?;
+        Ok((
+            outcome == diffslice::tui::TuiOutcome::ApplyConfirmed,
+            edited,
+        ))
+    }
+    #[cfg(not(feature = "tui"))]
+    {
+        let _ = (repo, range, file_diffs, dag, slices, oracles, cfg);
+        Err(DiffSliceError::Environment(
+            "this diffslice binary was compiled without the `tui` feature (rebuild with `--features tui`)"
+                .to_string(),
+        ))
+    }
+}
+
+fn run_tui_cmd(
+    repo: &GitRepo,
+    mut cfg: RuntimeConfig,
+    args: TuiArgs,
+    json_out: bool,
+) -> Result<()> {
+    args.shared.apply_overrides(&mut cfg);
+    let range = repo.resolve_range(&RangeOptions {
+        range: args.shared.range.as_deref(),
+        uncommitted: args.shared.uncommitted,
+        staged: args.shared.staged,
+        no_untracked: args.shared.no_untracked,
+        excludes: &args.shared.excludes,
+    })?;
+    let file_diffs = extract_file_diffs(repo, &range.base_tree, &range.target_tree)?;
+    let changed_paths: Vec<String> = file_diffs.iter().map(|f| f.path.clone()).collect();
+    let dag = DependencyGraph::build(repo, &range, &file_diffs, &cfg);
+    let mut initial = initial_partition_with_owners(&repo.root, &dag, &cfg);
+    annotate_slices_with_owners_and_risk(&repo.root, &dag, &mut initial);
+    let (oracles, notes) =
+        select_oracles(&repo.root, &dag.detected_languages, &changed_paths, &cfg);
+
+    let (apply_confirmed, mut edited_slices) =
+        run_tui_session(repo, &range, &file_diffs, &dag, initial, &oracles, &cfg)?;
+
+    // Synthesize exact lossless prefix trees for the edited slices.
+    let mut cumulative = Vec::new();
+    let mut last_tree = range.base_tree.clone();
+    for slice in &mut edited_slices {
+        cumulative.extend_from_slice(&slice.unit_ids);
+        let state = PrefixState::build(
+            &file_diffs,
+            &dag.units,
+            &dag.analyses,
+            &dag.old_analyses,
+            &cumulative,
+        );
+        let tree_sha = write_prefix_tree(repo, &range.base_tree, &state)?;
+        slice.tree_sha = Some(tree_sha.clone());
+        last_tree = tree_sha;
+    }
+    verify_lossless_tree(&last_tree, &range.target_tree)?;
+    annotate_slices_with_owners_and_risk(&repo.root, &dag, &mut edited_slices);
+
+    let report = diffslice::planner::converge::ConvergenceReport {
+        slices: edited_slices,
+        oracles_used: oracles.iter().map(|o| o.name()).collect(),
+        notes,
+        baseline_preexisting_errors: 0,
+        oracle_runs: 0,
+        oracle_cache_hits: 0,
+        events: Vec::new(),
+        lossless_verified: true,
+        target_tree_sha: range.target_tree.clone(),
+        duration_ms: 0,
+    };
+
+    if let Some(save_path) = &args.save_plan {
+        write_saved_plan(save_path, &range, file_diffs.len(), &dag, &report)?;
+    }
+
+    if apply_confirmed {
+        let prefix = args.prefix.unwrap_or_else(|| cfg.branch_prefix.clone());
+        let emit_opts = EmitOptions {
+            prefix: prefix.clone(),
+            branch: None,
+            dry_run: false,
+            force: false,
+            prune_prefix: false,
+            submit: false,
+            open_ready: false,
+            commit_style: cfg.commit_style,
+            title_prefix: cfg.title_prefix.clone(),
+            signoff: cfg.signoff,
+            gpg_sign: cfg.gpg_sign,
+            trailers: cfg.trailers.clone(),
+        };
+        let emit_res = dispatch_emit(
+            args.emit,
+            repo,
+            &range,
+            &dag,
+            &report.slices,
+            &prefix,
+            None,
+            &emit_opts,
+        )?;
+        let out = PlanOutput {
+            range: &range,
+            total_files: file_diffs.len(),
+            total_units: dag.units.len(),
+            graph_edges: dag.edge_count,
+            report: &report,
+            emit: Some(&emit_res),
+        };
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out)
+                    .map_err(|e| DiffSliceError::Environment(e.to_string()))?
+            );
+        } else {
+            print_plan_human(&out, false);
+        }
+    } else if !json_out {
+        println!("TUI closed without applying changes.");
+    }
+    Ok(())
+}
+
+fn run_restack_cmd(
+    repo: &GitRepo,
+    mut cfg: RuntimeConfig,
+    args: RestackArgs,
+    json_out: bool,
+) -> Result<()> {
+    if let Some(cmd) = args.verify_cmd {
+        cfg.verify_cmd = Some(cmd);
+    }
+    if args.no_verify {
+        cfg.no_verify = true;
+    }
+    let gpg_sign = if args.gpg_sign {
+        Some(true)
+    } else if args.no_gpg_sign {
+        Some(false)
+    } else {
+        cfg.gpg_sign
+    };
+    let res = run_restack(
+        repo,
+        RestackOptions {
+            prefix: args.prefix.as_deref(),
+            explicit_layers: &args.layers,
+            onto: args.onto.as_deref(),
+            dry_run: args.dry_run,
+            gpg_sign,
+            cfg: &cfg,
+        },
+    )?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&res)
+                .map_err(|e| DiffSliceError::Environment(e.to_string()))?
+        );
+    } else {
+        print_restack_human(&res);
+    }
+    Ok(())
+}
+
+fn run_absorb_cmd(
+    repo: &GitRepo,
+    mut cfg: RuntimeConfig,
+    args: AbsorbArgs,
+    json_out: bool,
+) -> Result<()> {
+    if let Some(cmd) = args.verify_cmd {
+        cfg.verify_cmd = Some(cmd);
+    }
+    if args.no_verify {
+        cfg.no_verify = true;
+    }
+    let gpg_sign = if args.gpg_sign {
+        Some(true)
+    } else if args.no_gpg_sign {
+        Some(false)
+    } else {
+        cfg.gpg_sign
+    };
+    let res = run_absorb(
+        repo,
+        AbsorbOptions {
+            prefix: args.prefix.as_deref(),
+            explicit_layers: &args.layers,
+            staged: args.staged,
+            no_untracked: args.no_untracked,
+            excludes: &args.excludes,
+            dry_run: args.dry_run,
+            gpg_sign,
+            cfg: &cfg,
+        },
+    )?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&res)
+                .map_err(|e| DiffSliceError::Environment(e.to_string()))?
+        );
+    } else {
+        print_absorb_human(&res);
+    }
+    Ok(())
 }
 
 fn run_explain(
@@ -232,7 +499,7 @@ fn run_explain(
     })?;
     let file_diffs = extract_file_diffs(repo, &range.base_tree, &range.target_tree)?;
     let dag = DependencyGraph::build(repo, &range, &file_diffs, &cfg);
-    let slices = initial_partition(&dag, &cfg);
+    let slices = initial_partition_with_owners(&repo.root, &dag, &cfg);
 
     let effective_fmt = if json_out {
         ExplainFormat::Json
@@ -267,6 +534,41 @@ fn run_explain(
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_emit(
+    mode: EmitMode,
+    repo: &GitRepo,
+    range: &diffslice::git::ResolvedRange,
+    dag: &DependencyGraph,
+    slices: &[diffslice::planner::partition::PlannedSlice],
+    prefix: &str,
+    branch_arg: Option<&str>,
+    opts: &EmitOptions,
+) -> Result<diffslice::emit::EmitResult> {
+    match mode {
+        EmitMode::GitStack => {
+            emit_git_stack(repo, range, Some(dag), slices, opts, EmitMode::GitStack)
+        }
+        EmitMode::GlabStack => emit_glab_stack(repo, range, Some(dag), slices, opts),
+        EmitMode::GhStack => emit_gh_stack(repo, range, Some(dag), slices, opts),
+        EmitMode::Graphite => emit_graphite(repo, range, Some(dag), slices, opts),
+        EmitMode::Jj => emit_jj(repo, range, Some(dag), slices, opts),
+        EmitMode::Bitbucket => emit_bitbucket(repo, range, Some(dag), slices, opts),
+        EmitMode::Commits => {
+            let branch = branch_arg
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("{}/stacked", prefix.trim_end_matches('/')));
+            emit_commits(repo, range, Some(dag), slices, &branch, opts)
+        }
+        EmitMode::Gerrit => {
+            let branch = branch_arg
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("{}/gerrit", prefix.trim_end_matches('/')));
+            emit_gerrit(repo, range, Some(dag), slices, &branch, opts)
+        }
+    }
 }
 
 fn run_apply(
@@ -308,7 +610,7 @@ fn run_apply(
         let file_diffs = extract_file_diffs(repo, &range.base_tree, &range.target_tree)?;
         let changed_paths: Vec<String> = file_diffs.iter().map(|f| f.path.clone()).collect();
         let dag = DependencyGraph::build(repo, &range, &file_diffs, &cfg);
-        let initial = initial_partition(&dag, &cfg);
+        let initial = initial_partition_with_owners(&repo.root, &dag, &cfg);
         let (oracles, notes) =
             select_oracles(&repo.root, &dag.detected_languages, &changed_paths, &cfg);
         let report = converge_and_verify(ConvergeRequest {
@@ -339,34 +641,16 @@ fn run_apply(
         trailers,
     };
 
-    let emit_res = match args.emit {
-        EmitMode::GitStack => emit_git_stack(
-            repo,
-            &range,
-            Some(&dag),
-            &report.slices,
-            &emit_opts,
-            EmitMode::GitStack,
-        )?,
-        EmitMode::GlabStack => {
-            emit_glab_stack(repo, &range, Some(&dag), &report.slices, &emit_opts)?
-        }
-        EmitMode::Commits => {
-            let branch = args
-                .branch
-                .clone()
-                .unwrap_or_else(|| format!("{}/stacked", prefix.trim_end_matches('/')));
-            emit_commits(
-                repo,
-                &range,
-                Some(&dag),
-                &report.slices,
-                &branch,
-                &emit_opts,
-            )?
-        }
-        EmitMode::GhStack => emit_gh_stack(repo, &range, Some(&dag), &report.slices, &emit_opts)?,
-    };
+    let emit_res = dispatch_emit(
+        args.emit,
+        repo,
+        &range,
+        &dag,
+        &report.slices,
+        &prefix,
+        args.branch.as_deref(),
+        &emit_opts,
+    )?;
 
     let out = PlanOutput {
         range: &range,
@@ -409,8 +693,6 @@ fn load_and_resynthesize_plan(
         ))
     })?;
 
-    // Re-extract diffs & DAG so even if the user edited unit assignments or titles in the plan
-    // JSON, every prefix tree SHA is freshly computed and strictly verified lossless!
     let file_diffs = extract_file_diffs(repo, &saved.range.base_tree, &saved.range.target_tree)?;
     let dag = DependencyGraph::build(repo, &saved.range, &file_diffs, cfg);
 
@@ -446,19 +728,24 @@ fn load_and_resynthesize_plan(
 }
 
 fn validate_apply_flags(args: &ApplyArgs) -> Result<()> {
-    if args.submit && !matches!(args.emit, EmitMode::GhStack | EmitMode::GlabStack) {
+    if args.submit
+        && !matches!(
+            args.emit,
+            EmitMode::GhStack | EmitMode::GlabStack | EmitMode::Graphite | EmitMode::Gerrit
+        )
+    {
         return Err(DiffSliceError::Config(
-            "`--submit` is only supported with `--emit gh-stack` or `--emit glab-stack`"
+            "`--submit` is only supported with `--emit gh-stack`, `glab-stack`, `graphite`, or `gerrit`"
                 .to_string(),
         ));
     }
-    if args.branch.is_some() && args.emit != EmitMode::Commits {
+    if args.branch.is_some() && !matches!(args.emit, EmitMode::Commits | EmitMode::Gerrit) {
         return Err(DiffSliceError::Config(
-            "`--branch` is only supported with `--emit commits` (use `--prefix` for stacked branch modes)"
+            "`--branch` is only supported with `--emit commits` or `--emit gerrit` (use `--prefix` for stacked branch modes)"
                 .to_string(),
         ));
     }
-    if args.prune_prefix && args.emit == EmitMode::Commits {
+    if args.prune_prefix && matches!(args.emit, EmitMode::Commits | EmitMode::Gerrit) {
         return Err(DiffSliceError::Config(
             "`--prune-prefix` is only supported with branch-stack emit modes".to_string(),
         ));
@@ -513,7 +800,6 @@ fn run_verify(
     let pycache_dir = wt.pycache_dir().to_path_buf();
     let cargo_target_dir = repo.git_dir.join("diffslice").join("cargo-target");
 
-    // Baseline on top layer.
     let mut baseline_counts: HashMap<String, usize> = HashMap::new();
     let mut baseline_exit_codes: HashMap<String, i32> = HashMap::new();
 
@@ -689,7 +975,7 @@ fn emit_init_skill_output(paths: &[PathBuf], json: bool) -> Result<()> {
                 .map_err(|e| DiffSliceError::Environment(e.to_string()))?
         );
     } else {
-        println!("Installed diffslice agent skill(s):");
+        println!("Installed diffslice agent skill / MCP config(s):");
         for p in paths {
             println!("  - {}", p.display());
         }

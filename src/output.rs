@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 
+use crate::emit::restack::RestackResult;
 use crate::emit::{CleanResult, EmitResult, UndoResult};
 use crate::git::ResolvedRange;
+use crate::planner::absorb::AbsorbResult;
 use crate::planner::converge::ConvergenceReport;
 
 #[derive(Debug, Serialize)]
@@ -101,20 +103,25 @@ pub fn print_plan_human(out: &PlanOutput<'_>, print_stack_md: bool) {
     }
 
     println!();
-    println!("  #  SLICE                    LAYER       FILES  CHURN       STATUS");
-    println!("  -----------------------------------------------------------------------");
+    println!("  #  SLICE                    LAYER       FILES  CHURN       RISK    STATUS");
+    println!("  ------------------------------------------------------------------------------");
     for s in &out.report.slices {
         let churn = format!("+{}/-{}", s.added_lines, s.removed_lines);
         let status = if s.verified { "VERIFIED" } else { "STATIC" };
+        let risk = s.risk.as_ref().map(|r| r.level.label()).unwrap_or("low");
         println!(
-            "  {:<2} {:<24} {:<11} {:<6} {:<11} {}",
+            "  {:<2} {:<24} {:<11} {:<6} {:<11} {:<7} {}",
             s.index,
             truncate(&s.slug, 24),
             s.layer.slug(),
             s.files.len(),
             churn,
+            risk,
             status
         );
+        if !s.owners.is_empty() {
+            println!("       owners: {}", s.owners.join(", "));
+        }
         for f in s.files.iter().take(6) {
             println!("       - {f}");
         }
@@ -231,6 +238,48 @@ pub fn print_clean_human(res: &CleanResult) {
     }
     for b in &res.kept_unmerged {
         println!("  [kept-unmerged] {b}");
+    }
+}
+
+pub fn print_restack_human(res: &RestackResult) {
+    let mode = if res.dry_run { "dry-run" } else { "complete" };
+    let short_base = &res.base_commit[..res.base_commit.len().min(8)];
+    println!(
+        "diffslice restack ({mode})  onto={short_base}  verified={}",
+        res.verified
+    );
+    for l in &res.layers {
+        let old_s = &l.old_commit[..l.old_commit.len().min(8)];
+        let new_s = &l.new_commit[..l.new_commit.len().min(8)];
+        println!(
+            "  {:02}. {}  {} -> {}  [{}]",
+            l.index, l.branch, old_s, new_s, l.status
+        );
+    }
+}
+
+pub fn print_absorb_human(res: &AbsorbResult) {
+    let mode = if res.dry_run { "dry-run" } else { "complete" };
+    println!(
+        "diffslice absorb ({mode})  routed={} file(s)  verified={}  lossless={}",
+        res.assignments.len(),
+        res.verified,
+        res.lossless_verified
+    );
+    for a in &res.assignments {
+        println!(
+            "  [route] {} -> #{} `{}` ({})",
+            a.path, a.target_layer_index, a.target_branch, a.reason
+        );
+    }
+    println!();
+    for l in &res.layers {
+        let old_s = &l.old_commit[..l.old_commit.len().min(8)];
+        let new_s = &l.new_commit[..l.new_commit.len().min(8)];
+        println!(
+            "  {:02}. {}  {} -> {}  [{}]",
+            l.index, l.branch, old_s, new_s, l.status
+        );
     }
 }
 

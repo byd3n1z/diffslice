@@ -1,8 +1,10 @@
 pub mod commits;
+pub mod forges;
 pub mod gh_stack;
 pub mod git_stack;
 pub mod glab_stack;
 pub mod narrative;
+pub mod restack;
 pub mod skill;
 
 use std::collections::BTreeSet;
@@ -28,6 +30,14 @@ pub enum EmitMode {
     GhStack,
     /// Local chained branches + GitLab `glab mr` stack creation (optional `--submit`).
     GlabStack,
+    /// Local chained branches tracked via Graphite (`gt track`, optional `--submit`).
+    Graphite,
+    /// Local branches imported into a colocated Jujutsu (`jj`) repo via `jj git import`.
+    Jj,
+    /// Single branch with deterministic Gerrit `Change-Id` trailers (`refs/for/<base>`).
+    Gerrit,
+    /// Local chained branches + Bitbucket PR creation commands (`bkt`).
+    Bitbucket,
 }
 
 #[derive(Debug, Clone)]

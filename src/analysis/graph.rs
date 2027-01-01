@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::analysis::ast::{
     FileAnalysis, Language, analyze_source, group_hunks_import_aware, split_added_file_blocks,
 };
+use crate::analysis::enterprise_resolvers::{DotnetResolver, JvmResolver, SchemaResolver};
 use crate::analysis::go_resolver::GoResolver;
 use crate::analysis::imports::extract_referenced_identifiers;
 use crate::analysis::py_resolver::PyResolver;
@@ -60,6 +61,8 @@ pub enum EdgeKind {
     TestTarget,
     ConftestFixture,
     RuleGroup,
+    SchemaCodegen,
+    ProjectRef,
 }
 
 impl EdgeKind {
@@ -78,6 +81,8 @@ impl EdgeKind {
             Self::TestTarget => "test-target",
             Self::ConftestFixture => "conftest-fixture",
             Self::RuleGroup => "config-rule",
+            Self::SchemaCodegen => "schema-codegen",
+            Self::ProjectRef => "project-ref",
         }
     }
 }
@@ -178,6 +183,7 @@ impl DependencyGraph {
             target_overlays,
             known_paths.clone(),
             workspace_map.clone(),
+            cfg.link_paths.clone(),
         );
         let base_ts_resolver = TsResolver::new(
             repo,
@@ -185,6 +191,7 @@ impl DependencyGraph {
             base_overlays,
             known_paths.clone(),
             workspace_map,
+            cfg.link_paths.clone(),
         );
         let py_resolver = PyResolver::new(&repo.root, known_paths.clone(), &cfg.python_roots);
         let go_resolver = GoResolver::new(&repo.root, &known_paths);
@@ -209,6 +216,15 @@ impl DependencyGraph {
             };
             old_analyses.push(old_a);
         }
+
+        let paths_and_analyses: Vec<(&str, &FileAnalysis)> = file_diffs
+            .iter()
+            .zip(analyses.iter())
+            .map(|(fd, a)| (fd.path.as_str(), a))
+            .collect();
+        let jvm_resolver = JvmResolver::build(&paths_and_analyses);
+        let dotnet_resolver = DotnetResolver::build(&repo.root, &paths_and_analyses);
+        let schema_resolver = SchemaResolver::build(known_paths.clone(), &paths_and_analyses);
 
         // 1. Construct ChangeUnits (import-aware intra-file splitting + optional `--split-new-files`).
         let mut units = Vec::new();
@@ -431,6 +447,14 @@ impl DependencyGraph {
                         .resolve_use(&fd.path, &imp.specifier)
                         .into_iter()
                         .collect(),
+                    Language::Java | Language::Kotlin => {
+                        jvm_resolver.resolve(&fd.path, &imp.specifier)
+                    }
+                    Language::CSharp => dotnet_resolver.resolve_using(&fd.path, &imp.specifier),
+                    Language::Schema => schema_resolver
+                        .resolve_proto_import(&fd.path, &imp.specifier)
+                        .into_iter()
+                        .collect(),
                     _ => Vec::new(),
                 };
 
@@ -494,6 +518,97 @@ impl DependencyGraph {
                             }
                         }
                     }
+                }
+            }
+
+            // Cross-language schema codegen edges (`.proto`, `schema.prisma`, `.graphql` -> clients).
+            if lang != Language::Schema {
+                for schema_path in schema_resolver.matching_schemas_for_code_file(analysis) {
+                    if let Some(schema_units) = path_to_units.get(&schema_path) {
+                        for &su in schema_units {
+                            for &cu in importer_units {
+                                if !units[su].is_delete {
+                                    add_edge(
+                                        su,
+                                        cu,
+                                        EdgeKind::SchemaCodegen,
+                                        format!(
+                                            "consumes generated client from schema {schema_path}"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Java/Kotlin same-package peer edges (no explicit import needed inside one package).
+            if matches!(lang, Language::Java | Language::Kotlin)
+                && let Some(pkg) = analysis.package_name.as_deref()
+            {
+                let peers = jvm_resolver.same_package_peers(&fd.path, pkg);
+                if !peers.is_empty() {
+                    let body_idents =
+                        extract_referenced_identifiers(lang, fd.new_text().unwrap_or(""));
+                    for peer in peers {
+                        if let Some(peer_units) = path_to_units.get(&peer) {
+                            for &pu in peer_units {
+                                let uses_peer = units[pu]
+                                    .defined_symbols
+                                    .iter()
+                                    .any(|s| body_idents.contains(s));
+                                if uses_peer && !units[pu].is_delete {
+                                    for &iu in importer_units {
+                                        add_edge(
+                                            pu,
+                                            iu,
+                                            EdgeKind::Import,
+                                            format!("same JVM package `{pkg}` references {peer}"),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // C# `.csproj` `<ProjectReference>` dependency edges across sibling projects.
+            if lang == Language::CSharp {
+                let mut cur_dir = Path::new(&fd.path).parent();
+                while let Some(d) = cur_dir {
+                    let rel_dir = d.to_string_lossy().replace('\\', "/");
+                    let dep_dirs = dotnet_resolver.project_dependencies_for_dir(&rel_dir);
+                    if !dep_dirs.is_empty() {
+                        for dep_dir in dep_dirs {
+                            for (cand_path, cand_units) in &path_to_units {
+                                if cand_path.starts_with(&format!("{dep_dir}/"))
+                                    && cand_path.ends_with(".cs")
+                                {
+                                    for &du in cand_units {
+                                        if !units[du].is_delete {
+                                            for &iu in importer_units {
+                                                add_edge(
+                                                    du,
+                                                    iu,
+                                                    EdgeKind::ProjectRef,
+                                                    format!(
+                                                        "`.csproj` ProjectReference `{rel_dir}` -> `{dep_dir}`"
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    if d.as_os_str().is_empty() {
+                        break;
+                    }
+                    cur_dir = d.parent();
                 }
             }
 
@@ -864,14 +979,12 @@ fn resolve_unchanged_barrel_targets(
     py_resolver: &PyResolver,
     rust_resolver: &RustResolver,
 ) -> Vec<String> {
-    let spec = format!("{tree_sha}:{barrel_path}");
-    let Ok(out) = repo.git_readonly(&["cat-file", "-p", &spec]) else {
+    let Ok(Some((crate::git::batch::GitObjectKind::Blob, raw_bytes))) =
+        repo.read_tree_object(tree_sha, barrel_path)
+    else {
         return Vec::new();
     };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    let Ok(text) = std::str::from_utf8(&out.stdout) else {
+    let Ok(text) = std::str::from_utf8(&raw_bytes) else {
         return Vec::new();
     };
     let analysis = analyze_source(barrel_path, text);
@@ -949,7 +1062,15 @@ pub fn is_build_manifest(path: &str) -> bool {
             | "tsconfig.json"
             | "jsconfig.json"
             | "turbo.json"
+            | "pom.xml"
+            | "build.gradle"
+            | "build.gradle.kts"
+            | "settings.gradle"
+            | "settings.gradle.kts"
+            | "directory.build.props"
     ) || file_name.starts_with("tsconfig.")
+        || lower.ends_with(".csproj")
+        || lower.ends_with(".sln")
 }
 
 fn shares_workspace_scope(manifest_path: &str, target_path: &str) -> bool {
@@ -1010,6 +1131,10 @@ pub fn classify_layer(path: &str, analysis: &FileAnalysis) -> Layer {
         || file_name.contains(".stories.")
         || file_name.ends_with("_test.py")
         || file_name.ends_with("_test.go")
+        || file_name.ends_with("test.java")
+        || file_name.ends_with("tests.java")
+        || file_name.ends_with("test.kt")
+        || file_name.ends_with("tests.cs")
         || file_name == "conftest.py"
     {
         return Layer::Tests;

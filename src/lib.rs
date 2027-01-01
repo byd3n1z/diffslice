@@ -5,6 +5,9 @@ pub mod emit;
 pub mod error;
 pub mod explain;
 pub mod git;
+pub mod mcp;
 pub mod oracle;
 pub mod output;
 pub mod planner;
+#[cfg(feature = "tui")]
+pub mod tui;

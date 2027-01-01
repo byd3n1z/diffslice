@@ -1,15 +1,19 @@
 [package]
 name = "diffslice"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.96"
-description = "Split large AI-generated diffs into compiling, lossless Git or gh-stack layers using pure-Rust AST analysis and compiler-oracle fixpoint convergence — zero LLM calls."
+description = "Split large AI-generated diffs into compiling, lossless Git, GitHub, GitLab, Graphite, Jujutsu, or Gerrit PR stacks using pure-Rust AST analysis and compiler-oracle convergence — zero LLM calls."
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/byd3n1z/diffslice"
-keywords = ["git", "stacked-prs", "diff", "code-review", "cli"]
+keywords = ["git", "stacked-prs", "diff", "mcp", "cli"]
 categories = ["command-line-utilities", "development-tools"]
 exclude = ["scripts/", "benchmarks/", ".github/"]
+
+[features]
+default = ["tui"]
+tui = ["dep:ratatui", "dep:crossterm"]
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.{ archive-format }"
@@ -22,6 +26,7 @@ pkg-fmt = "zip"
 [dependencies]
 clap = { version = "4.6.10", features = ["derive", "env"] }
 clap_complete = "4.6.12"
+crossterm = { version = "0.28", optional = true }
 ctrlc = "3.5.4"
 imara-diff = "0.2.0"
 oxc_allocator = "0.152.0"
@@ -30,6 +35,7 @@ oxc_parser = "0.152.0"
 oxc_resolver = "11.25.1"
 oxc_span = "0.152.0"
 petgraph = "0.8.3"
+ratatui = { version = "0.29", optional = true }
 regex = "1.13.2"
 rustpython-parser = "0.4.0"
 serde = { version = "1.0.230", features = ["derive"] }
@@ -40,6 +46,9 @@ toml = "1.2"
 
 [target.'cfg(windows)'.dependencies]
 junction = "2.1.0"
+
+[dev-dependencies]
+proptest = "1.6"
 
 [profile.release]
 lto = "thin"

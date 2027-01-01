@@ -184,6 +184,18 @@ pub fn build_rich_commit_message(
             slice.added_lines,
             slice.removed_lines
         ));
+        if let Some(risk) = &slice.risk
+            && !risk.reasons.is_empty()
+        {
+            s.push_str(&format!(
+                "Risk: {} ({})\n",
+                risk.level.label(),
+                risk.reasons.join("; ")
+            ));
+        }
+        if !slice.owners.is_empty() {
+            s.push_str(&format!("Owners: {}\n", slice.owners.join(", ")));
+        }
 
         s.push_str(&format!("\nFiles ({}):\n", slice.files.len()));
         for f in slice.files.iter().take(25) {
@@ -493,8 +505,8 @@ pub fn render_github_pr_comment(out: &PlanOutput<'_>, dag: &DependencyGraph) -> 
         out.report.duration_ms
     ));
 
-    md.push_str("| # | Slice | Layer | Files | Churn | Key Symbols | Status |\n");
-    md.push_str("| :-: | :--- | :--- | :-: | :--- | :--- | :-: |\n");
+    md.push_str("| # | Slice | Layer | Files | Churn | Key Symbols | Risk | Owners | Status |\n");
+    md.push_str("| :-: | :--- | :--- | :-: | :--- | :--- | :-: | :--- | :-: |\n");
     for sl in &out.report.slices {
         let delta = compute_slice_symbol_delta(dag, sl);
         let mut sym_preview = BTreeSet::new();
@@ -505,9 +517,24 @@ pub fn render_github_pr_comment(out: &PlanOutput<'_>, dag: &DependencyGraph) -> 
         } else {
             format!("`{}`", format_symbol_list(&sym_preview, 3))
         };
+        let risk_col = sl
+            .risk
+            .as_ref()
+            .map(|r| r.level.label().to_ascii_uppercase())
+            .unwrap_or_else(|| "LOW".to_string());
+        let owner_col = if sl.owners.is_empty() {
+            "-".to_string()
+        } else {
+            sl.owners
+                .iter()
+                .take(2)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         let status = if sl.verified { "VERIFIED" } else { "STATIC" };
         md.push_str(&format!(
-            "| {} | `{}` | `{}` | {} | `+{}/-{}` | {} | {} |\n",
+            "| {} | `{}` | `{}` | {} | `+{}/-{}` | {} | `{}` | {} | {} |\n",
             sl.index,
             sl.slug,
             sl.layer.slug(),
@@ -515,6 +542,8 @@ pub fn render_github_pr_comment(out: &PlanOutput<'_>, dag: &DependencyGraph) -> 
             sl.added_lines,
             sl.removed_lines,
             sym_col,
+            risk_col,
+            owner_col,
             status
         ));
     }

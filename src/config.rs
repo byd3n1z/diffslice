@@ -87,6 +87,8 @@ pub struct RepoConfig {
     pub split_new_files: Option<bool>,
     /// Max parallel oracle threads per slice (default: 4; `1` disables parallel execution).
     pub jobs: Option<usize>,
+    /// Softly group slices by `.github/CODEOWNERS` ownership when packing (default: false).
+    pub respect_codeowners: Option<bool>,
 }
 
 /// Resolved runtime settings after merging `.diffslice.toml` and CLI flags.
@@ -115,6 +117,7 @@ pub struct RuntimeConfig {
     pub rules: Vec<SliceRule>,
     pub split_new_files: bool,
     pub jobs: usize,
+    pub respect_codeowners: bool,
 }
 
 pub fn default_exclude_from_loc() -> Vec<String> {
@@ -159,6 +162,7 @@ impl Default for RuntimeConfig {
             rules: Vec::new(),
             split_new_files: false,
             jobs: 4,
+            respect_codeowners: false,
         }
     }
 }
@@ -205,6 +209,9 @@ impl RepoConfig {
             rules: self.rules.unwrap_or_default(),
             split_new_files: self.split_new_files.unwrap_or(defaults.split_new_files),
             jobs: self.jobs.unwrap_or(defaults.jobs).max(1),
+            respect_codeowners: self
+                .respect_codeowners
+                .unwrap_or(defaults.respect_codeowners),
         }
     }
 }

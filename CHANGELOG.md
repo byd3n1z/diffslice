@@ -2,39 +2,41 @@
 
 All notable changes to `diffslice` are documented in this file.
 
+## [0.4.0] - 2027-01-01
+
+### Fixed
+- **Preamble-Safe `ImportLedger` Synthesis:** Preserves mandatory top-of-file preambles strictly above synthesized imports on intermediate slices — fixing Next.js `"use client"` / `"use server"` / `"use strict"`, Rust `#![...]` inner attributes & `//!` doc comments, Python shebangs / encodings / module docstrings / `from __future__ import ...`, Go `//go:build` + `package`, Java/Kotlin `package`, and C# `#nullable` pragmas.
+- **Mixed Import+Body Hunk Splitting:** Pure-insertion import hunks no longer falsely overlap adjacent body declarations, and boundary-straddling import+body hunks preserve attached body declarations on intermediate slices.
+- **Token-Accurate Stateful `LexCursor`:** Replaced naive brace counting in Go and Rust AST scanners with a stateful lexer properly handling multi-line Go backtick strings, Rust `r#"..."#` raw strings, `'{'` char literals vs. `'a` lifetimes, and nested Rust `/* ... */` block comments.
+- **Strict `GitOverlayFs` Virtual Tree Isolation:** Host filesystem fallback is now strictly scoped to `node_modules/` and configured `link_paths`, preventing dirty working-tree files from leaking into unchecked-out branch plans.
+
+### Performance
+- **Persistent `GitBatchSession` & Blob SHA Deduplication:** Shared long-lived `git cat-file --batch` pipe + cross-slice content-hash blob cache cuts Windows static planning on the 31-file `v0.1.0..v0.2.0` dogfood diff from **`11.34s` to `1.82s` (6.2x faster)** and speeds up TS/Python/Polyglot plans across the board.
+
+### Added
+- **Day-2 Stack Lifecycle (`diffslice restack` & `diffslice absorb`):**
+  - `diffslice restack`: Conflict-checked pure-ODB rebase (`git merge-tree --write-tree`) onto `--onto` or edited lower layers, optional compiler-oracle verification across every rebased layer, atomic ref updates, and `diffslice undo` rollback.
+  - `diffslice absorb`: Routes uncommitted or `--staged` review fixes directly into the exact owning stack layer (by path & AST symbol overlap), rebases upper layers, verifies losslessness + compilation, and updates refs atomically.
+- **Built-In Pure-Rust MCP Server (`diffslice mcp`):** Stdio JSON-RPC 2.0 server exposing `diffslice_plan`, `diffslice_explain`, `diffslice_apply` (guarded by `confirm: true`), `diffslice_restack`, `diffslice_absorb`, and `diffslice_undo` — plus `diffslice init-skill --target cursor,vscode,zed,claude-desktop` for instant IDE MCP configuration.
+- **Interactive Ratatui TUI (`diffslice tui` / `plan -i`):** 3-pane terminal studio (behind default-enabled `tui` Cargo feature) showing slices, valid DAG move bounds `[S_min..S_max]`, diff preview, inline commit title renaming (`r`), DAG-safe unit moves (`[`/`]`), merge (`m`), split (`s`), and live compiler verification (`v`).
+- **Forge & VCS Interoperability:** `--emit graphite` (`gt track`/`gt submit`), `--emit jj` (`jj git import`), `--emit gerrit` (deterministic 41-char `Change-Id` trailers for `refs/for/<base>`), and `--emit bitbucket` (`bkt pr create`).
+- **`CODEOWNERS` Routing & Blast-Radius Risk Scoring:** Pure-Rust `.github/CODEOWNERS` parser (`--respect-codeowners`) + deterministic `low`/`medium`/`high` risk badges in CLI, JSON, PR comments, and TUI.
+- **Enterprise Languages & Cross-Language Schema Graph:** Pure-Rust AST analyzers, resolvers, and auto-detected compiler oracles for **Java/Kotlin** (`gradlew`/`mvn`), **C#/.NET** (`.csproj` `<ProjectReference>` + `dotnet build`), and **Schema Codegen** (`.proto`, `schema.prisma`, `.graphql` -> generated client edges).
+- **Property-Based Fuzzing (`proptest`):** 600+ randomized cases proving byte-exact hunk synthesis and preamble-safe `ImportLedger` invariants (`67` total passing tests).
+
 ## [0.3.0] - 2026-12-31
 
 ### Added
-- **Import-Aware Intra-File Splitting (`ImportLedger`):** Splits large modified TypeScript, JavaScript, Python, Go, and Rust files even when top-of-file imports are added, splicing only the minimal imports actually referenced by each intermediate slice while preserving exact `fd.new_bytes` on the final slice.
-- **Opt-In Brand-New File Splitting (`--split-new-files`):** Progressively splits oversized newly added files along top-level AST declarations while respecting intra-file symbol dependencies (`InFileSymbol` edges).
-- **First-Class Rust Support (`RustResolver` + `RustOracle`):**
-  - Pure-Rust AST parser for `mod foo;`, `#[path = "..."] mod foo;`, nested `use crate::{...}`, `super::`, `self::`, and Cargo workspace cross-crate imports.
-  - Automatic `mod` declaration ordering preventing `E0583` (`file not found for module`) on intermediate slices.
-  - Auto-detected native `cargo check --all-targets --message-format=json` oracle using an isolated warm target directory (`.git/diffslice/cargo-target`) with zero `rust-analyzer` lock contention.
-- **Virtual Git-Tree Resolver (`GitOverlayFs`) & Monorepo `WorkspaceMap`:**
-  - Resolves `tsconfig.json` `paths`, `extends`, and ESM extensions directly from Git trees (`target_tree` & `base_tree`) even on unchecked-out branches or deleted files.
-  - Parses `package.json#workspaces` and `pnpm-workspace.yaml`, maps compiled `dist/`/`build/`/`.d.ts` targets back to modified `src/` files, and performs 1-hop unchanged barrel bridging (`index.ts`, `__init__.py`, `mod.rs`).
-- **Oracle Turbo Engine:**
-  - Scoped content-addressed oracle memoization skipping unchanged-language slices automatically (`oracle_cache_hits`).
-  - Bounded parallel multi-oracle execution (`--jobs <N>`).
-  - Move 2.5 `O(log U)` DAG-closed delta-debug bisection (`bisect_pull`) to isolate hidden dependencies on opaque oracle failures before falling back to coalescing.
-- **Deterministic AST Symbol-Diff Commit & PR Narratives:** Conventional Commit titles and commit bodies automatically summarize added/updated/removed symbols, Alembic migration chains, cross-slice dependency rationale, and stack progress (`<- current`).
-- **New CLI Commands & Formats:**
-  - `diffslice explain [RANGE] [--path <FILE>] [--format text|mermaid|dot|json]` — diagnose why files were grouped or ordered, highlight Tarjan SCC cycles, and export Mermaid or Graphviz DOT graphs.
-  - `diffslice clean [--prefix <PREFIX>] [--merged] [--base <REF>] [--dry-run]` — safely remove stale or already-merged local stack branches (never touches checked-out branches).
-  - `diffslice completions <bash|zsh|fish|powershell|elvish>` — zero-dependency shell completion scripts.
-  - `diffslice plan --format github-comment` — sticky Markdown PR comment with slice table, symbol summary, and Mermaid DAG.
-- **Declarative `.diffslice.toml` `[[rules]]`:** Group arbitrary path globs (`group_together = true`) and override architectural layers (`layer = "types"`, `"docs"`, etc.).
-- **CI & Zero-Friction Distribution:** Official composite GitHub Action (`action.yml`), SHA-256 verified installers (`scripts/install.sh`, `scripts/install.ps1`), `[package.metadata.binstall]` for `cargo-binstall`, and automated Homebrew `diffslice.rb` formula generation in release workflows.
-- **Field Benchmarks (`BENCHMARKS.md`):** Reproducible 4-scenario live benchmark suite including self-dogfooding on `diffslice v0.1.0..v0.2.0`.
+- Import-aware intra-file splitting (`ImportLedger`) and opt-in `--split-new-files`.
+- First-class Rust support (`RustResolver` + isolated `RustOracle` using `cargo check --all-targets --message-format=json`).
+- Virtual Git-tree `GitOverlayFs` + monorepo `WorkspaceMap` (`dist/` -> `src/` & 1-hop unchanged barrel bridge).
+- Oracle Turbo Engine (scoped oracle caching, parallel `--jobs`, Move 2.5 `O(log U)` delta-debug bisection).
+- Deterministic AST symbol-diff Conventional Commits, `diffslice explain`, `diffslice clean`, `diffslice completions`, `--format github-comment`, `.diffslice.toml` `[[rules]]`, official GitHub Action (`action.yml`), SHA-256 installers, and Homebrew `diffslice.rb`.
 
 ## [0.2.0] - 2026-12-31
 
 ### Added
-- Go language support (pure-Rust parser, `go.mod`/`go.work` resolver, `go test -run=^$ ./...` oracle).
-- Python upgrades (`if TYPE_CHECKING:` / lazy imports, Alembic & Django migration chains, `ty -> pyright -> basedpyright -> mypy -> ruff` priority chain, `--python-extra-cmd`).
-- Monorepo TypeScript support (workspace `tsconfig.json` detection, `tsc -b` solution references, dynamic `link_paths`, structured `[[oracles]]`).
-- Git safety upgrades (`--staged`, `--no-untracked`, `--exclude`, atomic `git update-ref --stdin`, branch overwrite & checked-out protection, `diffslice undo`, `--save-plan` / `--from-plan`, Conventional Commits, `--signoff`, `--gpg-sign`, `--trailer`, `--emit glab-stack`, `diffslice verify` ancestry enforcement).
+- Go language support, Python `TYPE_CHECKING` / Alembic / Django upgrades, monorepo TypeScript `tsc -b` & `[[oracles]]`, `--staged`, `--no-untracked`, `--exclude`, atomic `git update-ref --stdin`, `diffslice undo`, `--save-plan`/`--from-plan`, `--emit glab-stack`, and `diffslice verify` ancestry enforcement.
 
 ## [0.1.0] - 2026-12-31
 

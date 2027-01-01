@@ -9,14 +9,18 @@ use oxc_resolver::{
 
 use crate::analysis::workspace::WorkspaceMap;
 use crate::git::GitRepo;
+use crate::git::batch::GitObjectKind;
+
+#[derive(Debug, Clone)]
+enum CachedGitEntry {
+    Missing,
+    Dir,
+    File(Vec<u8>),
+}
 
 /// Virtual filesystem overlay backed by a specific Git tree (`base_tree` or `target_tree`) +
-/// in-memory `FileDiff` blobs, falling back to `repo_root` on disk for `node_modules/` and
-/// unchanged workspace config files.
-///
-/// This enables `oxc_resolver` to resolve `@/*` `tsconfig.paths` aliases, workspace packages,
-/// and newly added or deleted directories accurately even when the sliced branch is NOT
-/// currently checked out!
+/// in-memory `FileDiff` blobs, strictly restricting host-disk fallback to `node_modules/` and
+/// configured `link_paths` so unchecked-out branch resolution never leaks dirty working-tree files.
 pub struct GitOverlayFs {
     repo_root: PathBuf,
     repo: Option<GitRepo>,
@@ -25,8 +29,10 @@ pub struct GitOverlayFs {
     overlays: HashMap<String, Option<Vec<u8>>>,
     /// Directories guaranteed to exist in the virtual overlay.
     virtual_dirs: HashSet<String>,
-    /// Lazy cache of paths read directly from `git cat-file blob <tree>:<path>`.
-    git_cache: Arc<RwLock<HashMap<String, Option<Vec<u8>>>>>,
+    /// Extra gitignored codegen/dependency paths allowed to read from host disk.
+    link_paths: Vec<String>,
+    /// Lazy cache backed by the repo's persistent `git cat-file --batch` session.
+    git_cache: Arc<RwLock<HashMap<String, CachedGitEntry>>>,
 }
 
 impl GitOverlayFs {
@@ -34,6 +40,7 @@ impl GitOverlayFs {
         repo: &GitRepo,
         tree_sha: &str,
         overlays: HashMap<String, Option<Vec<u8>>>,
+        link_paths: Vec<String>,
     ) -> Self {
         let mut virtual_dirs = HashSet::new();
         for (rel, content) in &overlays {
@@ -54,6 +61,7 @@ impl GitOverlayFs {
             tree_sha: Some(tree_sha.to_string()),
             overlays,
             virtual_dirs,
+            link_paths,
             git_cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -63,9 +71,25 @@ impl GitOverlayFs {
         Some(normalize_posix(rel))
     }
 
-    fn read_from_git_tree(&self, rel: &str) -> Option<Vec<u8>> {
-        if rel.is_empty() || rel.starts_with("node_modules/") || rel.contains("/node_modules/") {
-            return None;
+    fn allow_host_disk_fallback(&self, rel: &str) -> bool {
+        if rel == "node_modules"
+            || rel.starts_with("node_modules/")
+            || rel.contains("/node_modules/")
+        {
+            return true;
+        }
+        self.link_paths.iter().any(|lp| {
+            let clean = lp.trim_start_matches("./").trim_end_matches('/');
+            !clean.is_empty() && (rel == clean || rel.starts_with(&format!("{clean}/")))
+        })
+    }
+
+    fn lookup_git_tree(&self, rel: &str) -> CachedGitEntry {
+        if rel.is_empty() {
+            return CachedGitEntry::Dir;
+        }
+        if self.allow_host_disk_fallback(rel) {
+            return CachedGitEntry::Missing;
         }
         if let Ok(guard) = self.git_cache.read()
             && let Some(cached) = guard.get(rel)
@@ -73,18 +97,17 @@ impl GitOverlayFs {
             return cached.clone();
         }
         let (Some(repo), Some(tree)) = (&self.repo, &self.tree_sha) else {
-            return None;
+            return CachedGitEntry::Missing;
         };
-        let spec = format!("{tree}:{rel}");
-        let fetched = repo
-            .git_readonly(&["cat-file", "-p", &spec])
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| o.stdout);
+        let entry = match repo.read_tree_object(tree, rel) {
+            Ok(Some((GitObjectKind::Blob, bytes))) => CachedGitEntry::File(bytes),
+            Ok(Some((GitObjectKind::Tree, _))) => CachedGitEntry::Dir,
+            _ => CachedGitEntry::Missing,
+        };
         if let Ok(mut guard) = self.git_cache.write() {
-            guard.insert(rel.to_string(), fetched.clone());
+            guard.insert(rel.to_string(), entry.clone());
         }
-        fetched
+        entry
     }
 }
 
@@ -96,6 +119,7 @@ impl FileSystem for GitOverlayFs {
             tree_sha: None,
             overlays: HashMap::new(),
             virtual_dirs: HashSet::new(),
+            link_paths: Vec::new(),
             git_cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -107,8 +131,19 @@ impl FileSystem for GitOverlayFs {
                     .clone()
                     .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "deleted in overlay"));
             }
-            if let Some(bytes) = self.read_from_git_tree(&rel) {
-                return Ok(bytes);
+            match self.lookup_git_tree(&rel) {
+                CachedGitEntry::File(bytes) => return Ok(bytes),
+                CachedGitEntry::Dir => {
+                    return Err(io::Error::new(io::ErrorKind::IsADirectory, "git tree dir"));
+                }
+                CachedGitEntry::Missing => {
+                    if !self.allow_host_disk_fallback(&rel) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "absent from virtual git tree",
+                        ));
+                    }
+                }
             }
         }
         std::fs::read(path)
@@ -134,8 +169,17 @@ impl FileSystem for GitOverlayFs {
             if self.virtual_dirs.contains(&rel) {
                 return Ok(FileMetadata::new(false, true, false));
             }
-            if self.read_from_git_tree(&rel).is_some() {
-                return Ok(FileMetadata::new(true, false, false));
+            match self.lookup_git_tree(&rel) {
+                CachedGitEntry::File(_) => return Ok(FileMetadata::new(true, false, false)),
+                CachedGitEntry::Dir => return Ok(FileMetadata::new(false, true, false)),
+                CachedGitEntry::Missing => {
+                    if !self.allow_host_disk_fallback(&rel) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "absent from virtual git tree",
+                        ));
+                    }
+                }
             }
         }
         std::fs::metadata(path).map(FileMetadata::from)
@@ -155,8 +199,17 @@ impl FileSystem for GitOverlayFs {
             if self.virtual_dirs.contains(&rel) {
                 return Ok(FileMetadata::new(false, true, false));
             }
-            if self.read_from_git_tree(&rel).is_some() {
-                return Ok(FileMetadata::new(true, false, false));
+            match self.lookup_git_tree(&rel) {
+                CachedGitEntry::File(_) => return Ok(FileMetadata::new(true, false, false)),
+                CachedGitEntry::Dir => return Ok(FileMetadata::new(false, true, false)),
+                CachedGitEntry::Missing => {
+                    if !self.allow_host_disk_fallback(&rel) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "absent from virtual git tree",
+                        ));
+                    }
+                }
             }
         }
         std::fs::symlink_metadata(path).map(FileMetadata::from)
@@ -192,6 +245,7 @@ impl TsResolver {
         overlays: HashMap<String, Option<Vec<u8>>>,
         known_paths: HashSet<String>,
         workspace_map: WorkspaceMap,
+        link_paths: Vec<String>,
     ) -> Self {
         let options = ResolveOptions {
             tsconfig: Some(TsconfigDiscovery::Auto),
@@ -232,7 +286,7 @@ impl TsResolver {
             ..ResolveOptions::default()
         };
 
-        let fs = GitOverlayFs::from_tree(repo, tree_sha, overlays);
+        let fs = GitOverlayFs::from_tree(repo, tree_sha, overlays, link_paths);
         Self {
             repo_root: repo.root.clone(),
             resolver: ResolverGeneric::new_with_file_system(fs, options),

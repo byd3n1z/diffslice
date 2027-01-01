@@ -47,7 +47,10 @@ diffslice plan --staged --json
 - **Python (FastAPI / Django / `uv`):** Prefer `ty`, `pyright`, or `mypy`. Add `--python-extra-cmd "pytest --collect-only"` (or `--verify-cmd "uv run ty check && uv run pytest --collect-only"`) to validate imports and fixtures. If Alembic/Django/SQL migrations are present, verify in the plan that migrations land before ORM models/queries and `down_revision` chains are intact.
 - **Go:** Default oracle runs `go test -run=^$ ./...` (compiles both packages and `*_test.go`). For custom builds or tags, pass `--verify-cmd "go test -tags=... -run=^$ ./..."`.
 - **Rust:** Auto-detected natively (`cargo check --all-targets --message-format=json`, using an isolated warm target dir under `.git/diffslice/cargo-target`, with AST `mod` / `use crate::` / workspace dependency awareness).
+- **Java / Kotlin & C# / .NET:** Auto-detected via Gradle/Maven (`gradlew`/`mvn`) and `dotnet build --no-restore`, plus cross-language `.proto` / `schema.prisma` / `.graphql` dependency edges.
 - **Large Newly Added Files:** Pass `--split-new-files` to progressively split oversized newly created files along AST declaration boundaries.
+- **Day-2 Stack Lifecycle (`absorb` & `restack`):** Run `diffslice absorb --prefix slice/<topic>` to route working-tree review fixes directly into the owning stack layer and rebase upper slices cleanly, or `diffslice restack --onto main` after upstream merges.
+- **Interactive TUI & MCP Server:** Launch `diffslice tui` (`plan -i`) for visual slice editing, or configure `diffslice mcp` in Cursor / VS Code / Zed / Claude Desktop for native MCP tool calls.
 - **Debugging Couplings & Cycles:** Run `diffslice explain <base>..HEAD` (or `--path <file> --format mermaid`) whenever files stay glued together or collapse into fewer slices than expected.
 - **Cleaning Merged Stack Branches:** Run `diffslice clean --prefix slice/<topic> --merged --dry-run` before removing merged branches.
 
@@ -118,31 +121,64 @@ pub fn write_agent_skills(
         repo_root.to_path_buf()
     };
 
-    let mut destinations = Vec::new();
+    let mut destinations: Vec<(PathBuf, String)> = Vec::new();
     for raw_target in targets {
         let target = validate_skill_target(raw_target)?;
-        let rel = match target.as_str() {
-            "claude" | "claude-code" => PathBuf::from(".claude/skills/diffslice/SKILL.md"),
-            "codex" | "agents" => PathBuf::from(".agents/skills/diffslice/SKILL.md"),
-            other => PathBuf::from(format!(".{other}/skills/diffslice/SKILL.md")),
+        let (rel, content) = match target.as_str() {
+            "claude" | "claude-code" => (
+                PathBuf::from(".claude/skills/diffslice/SKILL.md"),
+                SKILL_CONTENT.to_string(),
+            ),
+            "codex" | "agents" => (
+                PathBuf::from(".agents/skills/diffslice/SKILL.md"),
+                SKILL_CONTENT.to_string(),
+            ),
+            "cursor" => (
+                PathBuf::from(".cursor/mcp.json"),
+                mcp_config_json("mcpServers"),
+            ),
+            "vscode" | "copilot" => (
+                PathBuf::from(".vscode/mcp.json"),
+                mcp_config_json("servers"),
+            ),
+            "zed" => (
+                PathBuf::from(".zed/settings.json"),
+                mcp_config_json("context_servers"),
+            ),
+            "claude-desktop" => (
+                PathBuf::from("claude_desktop_config.json"),
+                mcp_config_json("mcpServers"),
+            ),
+            other => (
+                PathBuf::from(format!(".{other}/skills/diffslice/SKILL.md")),
+                SKILL_CONTENT.to_string(),
+            ),
         };
         let abs = base_root.join(rel);
         if abs.exists() && !force {
             return Err(DiffSliceError::Config(format!(
-                "refusing to overwrite existing skill file `{}` (pass `--force` to overwrite or `--print` to preview)",
+                "refusing to overwrite existing skill/MCP config `{}` (pass `--force` to overwrite or `--print` to preview)",
                 abs.display()
             )));
         }
-        destinations.push(abs);
+        destinations.push((abs, content));
     }
 
-    for abs in &destinations {
+    let mut written = Vec::with_capacity(destinations.len());
+    for (abs, content) in destinations {
         if let Some(parent) = abs.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(abs, SKILL_CONTENT)?;
+        std::fs::write(&abs, content)?;
+        written.push(abs);
     }
-    Ok(destinations)
+    Ok(written)
+}
+
+fn mcp_config_json(root_key: &str) -> String {
+    format!(
+        "{{\n  \"{root_key}\": {{\n    \"diffslice\": {{\n      \"command\": \"diffslice\",\n      \"args\": [\"mcp\"]\n    }}\n  }}\n}}\n"
+    )
 }
 
 fn user_home_dir() -> Option<PathBuf> {
