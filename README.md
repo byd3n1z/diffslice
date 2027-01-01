@@ -10,11 +10,15 @@
 [![Rust 1.96+](https://img.shields.io/badge/rust-1.96%2B-orange.svg)](https://www.rust-lang.org/)
 [![Pure Rust · Zero LLM](https://img.shields.io/badge/architecture-pure%20rust%20%C2%B7%20zero%20llm-2ea44f.svg)](#core-guarantees)
 
+[Quick Start](#quick-start) · [How It Works](#how-it-works) · [Benchmarks](BENCHMARKS.md) · [GitHub Action](#github-action-sticky-pr-stack-plan) · [CLI Reference](#cli-reference) · [Changelog](CHANGELOG.md)
+
 </div>
 
 ---
 
 `diffslice` takes a large feature branch, staged index, or uncommitted working-tree diff and partitions it into a clean stack of smaller, dependency-ordered layers (`config -> migrations -> types -> core -> api -> tests -> docs`) across **TypeScript/JavaScript, Python, Go, and Rust**. Every intermediate layer is verified against your repository's real compiler or type-checker (`tsc`, `ty`, `pyright`, `mypy`, `go test -run=^$ ./...`, `cargo check --all-targets`, or any `--verify-cmd`), and the final layer is mathematically proved byte-for-byte identical to target (`tree(Slice_N) == tree(target)`).
+
+### Dogfooding Live: Splitting DiffSlice's Own `v0.1.0..v0.2.0` Release (31 Files, +5,513 / -1,029 LOC)
 
 ```text
 $ diffslice plan v0.1.0..v0.2.0 --max-loc 800
@@ -43,7 +47,31 @@ diffslice  v0.1.0..v0.2.0  (31 files, 48 units, 430 dependency edges)
   [ok] Lossless proof verified: tree(Slice_4) == tree(v0.2.0) (8078a24a2c99)
 ```
 
-> See [`BENCHMARKS.md`](BENCHMARKS.md) for full reproducible field benchmarks across Rust, TypeScript monorepos, Python/Alembic backends, and polyglot multi-oracle caching.
+> Notice what happened automatically above: static import analysis split `v0.1.0..v0.2.0` into 6 slices, then native `cargo check --all-targets` caught **two genuine breaking function-signature arity changes (`E0061`)** that no pure import graph can infer statically, converged the boundary automatically, **cache-skipped** the final docs slice (`0 ms`), and proved `tree(Slice_4) == tree(v0.2.0)`.
+
+---
+
+## Measured Field Benchmarks
+
+Full reproduction scripts and methodology live in [`BENCHMARKS.md`](BENCHMARKS.md).
+
+| Scenario | Scope | Verified Slices | Oracle Runs / Cache Hits | Verified Time | Lossless Proof |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **Rust Real-World Dogfood** (`diffslice v0.1.0..v0.2.0`) | 31 files · 48 units · 430 edges | **4 / 4** | 6 runs · 1 hit | **19.9s** warm | Exact (`8078a24a`) |
+| **TypeScript Monorepo** (`@acme/core` + barrel + `ImportLedger`) | 9 files · 10 units · 11 edges | **6 / 6** | 6 runs · 0 retries | **4.37s** | Exact |
+| **Python Backend** (Alembic chain + `ImportLedger` + `importlib`) | 7 files · 8 units · 6 edges | **6 / 6** | 6 runs · 0 retries | **5.00s** | Exact |
+| **Polyglot Monorepo** (TS + Py + Go + Docs, `--jobs 4`) | 8 files · 8 units · 3 edges | **5 / 5** | 7 runs · **8 hits (-53.3%)** | **3.13s** | Exact |
+
+---
+
+## Highlights in `v0.3.0`
+
+- **Import-Aware Intra-File Splitting (`ImportLedger`):** Modified TS/JS, Python, Go, and Rust files split cleanly even when top-of-file imports are added — each intermediate slice receives only the exact imports referenced by its hunks. Add `--split-new-files` to progressively split oversized newly created files along AST declaration boundaries.
+- **First-Class Rust Support (`RustResolver` + `RustOracle`):** Pure-Rust AST parsing for `mod`, `#[path]`, nested `use crate::{...}`, and Cargo workspace crates, `E0583`-safe ordering, and auto-detected `cargo check --all-targets --message-format=json` using an isolated warm target dir (`.git/diffslice/cargo-target`) with zero `rust-analyzer` lock contention.
+- **Virtual Git-Tree Resolver (`GitOverlayFs`) & Monorepo `WorkspaceMap`:** `oxc_resolver` resolves `tsconfig.json` `paths`/`extends` directly from Git trees even on unchecked-out branches; `WorkspaceMap` parses `package.json#workspaces` / `pnpm-workspace.yaml`, maps `dist/` -> `src/`, and bridges unchanged barrel files (`index.ts`, `__init__.py`, `mod.rs`) in 1 hop.
+- **Oracle Turbo Engine:** Scoped content-addressed oracle caching (`oracle_cache_hits`), parallel multi-oracle execution (`--jobs`), and **Move 2.5 `O(log U)` DAG-closed delta-debug bisection** on opaque failures.
+- **Deterministic AST Symbol-Diff Commit Narratives:** Generates review-ready Conventional Commit titles (`feat(types): define Currency and Invoice`, `chore(migrations): apply 09f8e7 after a1b2c3`), dependency rationale, stack tables, and `--format github-comment` sticky PR comments — with zero LLM tokens.
+- **New Ergonomics & Distribution:** `diffslice explain` (cycle diagnosis + Mermaid/DOT/JSON export), `diffslice clean` (`--merged`, `--dry-run`, active-branch safe), `diffslice completions <shell>`, declarative `.diffslice.toml` `[[rules]]`, official GitHub Action (`byd3n1z/diffslice@v0.3.0`), SHA-256 installers, `cargo-binstall`, and Homebrew `diffslice.rb`.
 
 ---
 
@@ -87,20 +115,20 @@ flowchart TD
     F -- "No (all layers pass)" --> H --> I --> J
 ```
 
-1. **Diff, AST & Import-Aware Splitting (`ImportLedger`):** Computes exact line hunks with `imara-diff` (Histogram) and parses TypeScript/JavaScript (`oxc_parser`), Python (`rustpython-parser` including `if TYPE_CHECKING:` and Alembic/Django migrations), Go, and Rust (`mod`, `#[path]`, nested `use crate::{...}`, workspace crates). Modified files split cleanly even when top-of-file imports are added — `ImportLedger` splices only the minimal imports referenced by each slice, while the final slice emits the exact raw `new_bytes`. Opt-in `--split-new-files` also splits oversized newly created files along top-level AST declarations.
+1. **Diff, AST & Import-Aware Splitting (`ImportLedger`):** Computes exact line hunks with `imara-diff` (Histogram) and parses TypeScript/JavaScript (`oxc_parser`), Python (`rustpython-parser` including `if TYPE_CHECKING:` and Alembic/Django migrations), Go, and Rust (`mod`, `#[path]`, nested `use crate::{...}`, workspace crates). Modified files split cleanly even when top-of-file imports are added — `ImportLedger` splices only the minimal imports referenced by each slice, while the final slice emits the exact raw `new_bytes`. Opt-in `--split-new-files` splits oversized newly created files along top-level AST declarations.
 2. **Virtual Git-Tree Resolution & Monorepo Graph:** `GitOverlayFs` feeds `oxc_resolver` directly from Git tree objects (`target_tree` & `base_tree`), so `tsconfig.json` `paths`/`extends` resolve accurately even for unchecked-out branches or deleted files. `WorkspaceMap` parses `package.json#workspaces` / `pnpm-workspace.yaml`, maps `dist/`/`.d.ts` back to `src/`, and bridges 1-hop unchanged barrel files (`index.ts`, `__init__.py`, `mod.rs`). `.diffslice.toml` `[[rules]]` customize grouping and layers.
 3. **Oracle Turbo Convergence Loop:** Runs auto-detected or custom compilers in an isolated OS temp-dir worktree (with warm `.git/diffslice/cargo-target` for Rust) using **Scoped Content-Addressed Memoization** (skipping unchanged-language slices), **Parallel Multi-Oracle Execution (`--jobs`)**, and **4-Stage Fixpoint Repair**:
    - **Move 1 — Pull Provider:** Pulls missing symbol/module provider units (plus transitive dependencies) into slice `k`.
    - **Move 2 — Push Consumer:** Pushes failing consumer units forward into slice `k + 1`.
    - **Move 2.5 — `O(log U)` Delta-Debug Bisection:** On opaque/unstructured failures when slice `k + 1` has 4+ units, isolates the minimal DAG-closed subset of slice `k + 1` needed to restore compilation instead of collapsing the whole slice.
    - **Move 3 — Coalesce Fallback:** Merges slice `k + 1` into slice `k`, guaranteeing termination.
-4. **AST Symbol-Diff Narratives, Lossless Proof & Atomic Refs:** Synthesizes deterministic Conventional Commit titles and bodies directly from AST symbol deltas (`feat(types): define Currency and Invoice`, `chore(migrations): apply 09f8e7 after a1b2c3`), dependency rationale, and stack tables. Proves `tree(Slice_N) == tree(target)` before atomically writing refs via `git update-ref --stdin` (with `diffslice undo` and `diffslice clean`).
+4. **AST Symbol-Diff Narratives, Lossless Proof & Atomic Refs:** Synthesizes deterministic Conventional Commit titles and bodies directly from AST symbol deltas, dependency rationale, and stack tables. Proves `tree(Slice_N) == tree(target)` before atomically writing refs via `git update-ref --stdin` (with `diffslice undo` and `diffslice clean`).
 
 ---
 
 ## Core Guarantees
 
-- **100% Pure Rust, Single Binary (~8.8 MB), Zero LLM Calls:** No C/C++ FFI, no API keys, no network calls, and no code leaves your machine.
+- **100% Pure Rust, Single Binary (~8.8 MiB), Zero LLM Calls:** No C/C++ FFI, no API keys, no network calls, and no code leaves your machine.
 - **Mathematical Lossless Proof (`tree(Slice_N) == tree(target)`):** Synthesizes trees directly from Git blobs and exact line slices without `git apply`. CRLF/LF, missing trailing newlines, file modes (`100755`), symlinks (`120000`), submodules (`160000`), renames+adds, deletions, and binaries round-trip byte-for-byte. Any mismatch halts with exit code `3`.
 - **Atomic Ref Safety, Undo & Safe Clean:** Refuses to overwrite existing branches without `--force`, hard-refuses any branch checked out in any worktree, writes all refs atomically, and supports `diffslice undo` and `diffslice clean --merged`.
 - **Sound Baseline Diagnostic-Diff Mode:** Tolerates pre-existing target errors as long as intermediate slices introduce **zero new errors**, while catching opaque non-zero crashes.
@@ -125,8 +153,8 @@ irm https://raw.githubusercontent.com/byd3n1z/diffslice/main/scripts/install.ps1
 ### Cargo / `cargo-binstall`
 
 ```bash
-# Prebuilt binary via cargo-binstall (once published or via --git)
-cargo binstall diffslice
+# Prebuilt binary via cargo-binstall (from GitHub Releases)
+cargo binstall --git https://github.com/byd3n1z/diffslice diffslice
 
 # Or build from source (Rust 1.96+)
 cargo install --git https://github.com/byd3n1z/diffslice --locked
@@ -208,6 +236,27 @@ diffslice apply main..HEAD --emit glab-stack --prefix slice/billing --submit
 diffslice verify main slice/billing/01-types slice/billing/02-core --strict
 diffslice undo
 diffslice clean --prefix slice/billing --merged --dry-run
+```
+
+### Example: Zero-LLM AST Commit Message Generated by `diffslice apply`
+
+```text
+feat(billing): add computeTax
+
+Symbol changes:
+- Added: computeTax
+
+Dependency rationale:
+- Depends on Slice #1 (`01-types`) — imports `../types/invoice` -> src/types/invoice.ts (1 edge(s))
+
+Layer: core (compiler-verified, +2/-0 LOC)
+
+Files (1):
+- src/billing/tax.ts
+
+Stack (base: main):
+- 1/2: 01-types (+2/-0)
+- 2/2: 02-billing (+2/-0) <- current
 ```
 
 ---
