@@ -23,6 +23,7 @@
 
 <p>
   <a href="#before-vs-after">Before vs. After</a> •
+  <a href="#why-not-just-ask-your-ai-agent-to-split-the-pr">Why Not an LLM?</a> •
   <a href="#formal-invariants--safety-guarantees">Invariants</a> •
   <a href="#see-it-in-action">Live Demo &amp; TUI</a> •
   <a href="#measured-benchmarks-v040">Benchmarks</a> •
@@ -70,6 +71,24 @@ AI coding agents and large refactors routinely produce 1,500–5,000-line multi-
     </tr>
   </tbody>
 </table>
+
+---
+
+## Why Not Just Ask Your AI Agent to Split the PR?
+
+> **Short answer:** Saving tokens is just a side effect. The real point is giving both humans and coding agents a **deterministic, compiler-verified power tool** where probabilistic LLMs are fundamentally unreliable.
+
+Think of it this way: Claude Code, Codex, and Cursor can write code, yet they do not format whitespace in their head — they invoke **`prettier` / `rustfmt`**. They do not read every file to search a repo — they invoke **`ripgrep`**. They do not guess whether code compiles — they invoke **`cargo check` / `tsc`**. **`diffslice` is that same deterministic power tool for splitting large diffs into compiling stacked PRs.**
+
+Asking an LLM directly to *"split this 2,500-line diff into 5 compiling PRs"* fails in four predictable ways:
+
+1. **Silent Dropped Lines & Lossy Patches:** Coding agents cannot use interactive `git add -p`; they rewrite files or craft manual patches, risking silently dropping a line, comment, CRLF ending, executable bit (`+x`), or edge case. `diffslice` proves **`tree(Slice_N) == tree(target)`** at the Git SHA-1 level and halts with exit code `3` on even a single-byte mismatch.
+2. **Red Intermediate Branches (Broken CI):** Guessing slices from filenames misses semantic couplings. Even when dogfooding `diffslice` on its own `v0.1.0..v0.2.0` diff, static import graphs alone could not see two breaking `E0061` function-arity changes — live `cargo check` caught and repaired both automatically. Having an agent manually spin up 5 temp worktrees, run compilers, and bisect failures takes 15–20 turns and pollutes `git status`.
+3. **Token Burn, Latency & Non-Determinism:** Stuffing 30 modified files into an LLM context burns tens of thousands of tokens, takes minutes, and produces a different partition every run. `diffslice` runs in **0 tokens**, **1.82s** static analysis + real compiler verification, with **100% deterministic output**.
+4. **Built for Three Workflows — Not Just AI Agents:**
+   - **AI Coding Agents (`diffslice mcp` & `SKILL.md`):** After implementing a large feature, the agent invokes `diffslice` instead of improvising lossy Git surgery.
+   - **Human Developers (`diffslice tui`, `absorb`, `restack`, `explain`):** Visually arrange large refactors within safe DAG bounds and route PR review fixes straight into the owning stack layer.
+   - **Engineering Teams & CI (`action.yml` & `CODEOWNERS`):** Automatically post sticky PR split plans with risk badges and team-aligned slice boundaries on oversized pull requests.
 
 ---
 
