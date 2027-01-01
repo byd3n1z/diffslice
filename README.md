@@ -7,6 +7,7 @@ Plan locally, check each step with your own toolchain and verify the final Git t
 
 [![CI](https://github.com/byd3n1z/diffslice/actions/workflows/ci.yml/badge.svg)](https://github.com/byd3n1z/diffslice/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/byd3n1z/diffslice?style=flat-square&color=087f73)](https://github.com/byd3n1z/diffslice/releases)
+[![DiffSlice PR Stack Plan on GitHub Marketplace](https://img.shields.io/badge/GitHub-Marketplace-c45500?style=flat-square&logo=github&logoColor=white)](https://github.com/marketplace/actions/diffslice-pr-stack-plan)
 [![Rust 1.96+](https://img.shields.io/badge/Rust-1.96%2B-98552f?style=flat-square)](Cargo.toml)
 [![MIT or Apache 2.0](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-485269?style=flat-square)](#license)
 
