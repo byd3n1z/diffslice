@@ -6,9 +6,9 @@ branding:
 
 inputs:
   version:
-    description: "DiffSlice release tag to install (e.g. v0.3.0) or 'latest'."
+    description: "DiffSlice release tag to install (e.g. v0.4.0) or 'latest'."
     required: false
-    default: "v0.3.0"
+    default: "v0.4.0"
   base:
     description: "Base branch/ref to diff against (defaults to PR base branch or main)."
     required: false
