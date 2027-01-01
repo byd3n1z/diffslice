@@ -7,7 +7,6 @@ description = "Split large AI-generated diffs into compiling, lossless Git or gh
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/byd3n1z/diffslice"
-homepage = "https://github.com/byd3n1z/diffslice"
 keywords = ["git", "stacked-prs", "diff", "code-review", "cli"]
 categories = ["command-line-utilities", "development-tools"]
 exclude = ["scripts/", "benchmarks/", ".github/"]

@@ -99,11 +99,8 @@ impl RustResolver {
                 (cur, &segments[idx..])
             }
             first => {
-                if let Some(c) = self.crates.iter().find(|c| c.crate_ident == first) {
-                    (PathBuf::from(&c.src_dir), &segments[1..])
-                } else {
-                    return None;
-                }
+                let c = self.crates.iter().find(|c| c.crate_ident == first)?;
+                (PathBuf::from(&c.src_dir), &segments[1..])
             }
         };
 
