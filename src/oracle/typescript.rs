@@ -29,8 +29,15 @@ impl TypeScriptOracle {
     /// Detect root or affected workspace `tsconfig.json` files and determine whether to invoke
     /// `tsc --noEmit` or `tsc -b --noEmit` (for solution-style `"references"` configs).
     pub fn detect(repo_root: &Path, changed_paths: &[String]) -> (Vec<Self>, Vec<String>) {
+        Self::detect_in(repo_root, repo_root, changed_paths)
+    }
+    pub(super) fn detect_in(
+        repo_root: &Path,
+        tools: &Path,
+        changed_paths: &[String],
+    ) -> (Vec<Self>, Vec<String>) {
         let mut notes = Vec::new();
-        let Some((tsc_bin, bin_origin)) = find_tsc_binary(repo_root) else {
+        let Some((tsc_bin, bin_origin)) = find_tsc_binary(tools) else {
             if repo_root.join("tsconfig.json").exists()
                 || has_any_affected_tsconfig(repo_root, changed_paths)
             {
@@ -95,7 +102,7 @@ impl TypeScriptOracle {
             };
             oracles.push(Self {
                 tsc_bin: tsc_bin.clone(),
-                tsconfig_rel,
+                tsconfig_rel: tsconfig_rel.clone(),
                 mode,
                 label,
                 scope: OracleScope {
@@ -111,7 +118,11 @@ impl TypeScriptOracle {
                         "json".into(),
                     ],
                     manifest_names: vec!["tsconfig.json".into(), "package.json".into()],
-                    path_prefixes: Vec::new(),
+                    path_prefixes: tsconfig_rel
+                        .parent()
+                        .map(|d| d.to_string_lossy().replace('\\', "/"))
+                        .into_iter()
+                        .collect(),
                 },
             });
         }

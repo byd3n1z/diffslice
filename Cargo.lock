@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "diffslice"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "clap",
  "clap_complete",
@@ -436,6 +436,7 @@ dependencies = [
  "ctrlc",
  "imara-diff",
  "junction",
+ "libc",
  "oxc_allocator",
  "oxc_ast",
  "oxc_parser",
@@ -450,7 +451,9 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "tiny-keccak",
  "toml",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

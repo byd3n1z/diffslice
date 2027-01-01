@@ -67,10 +67,11 @@ $Results += [PSCustomObject]@{
     Units          = $rustJson.total_units
     Edges          = $rustJson.graph_edges
     StaticMs       = $swStatic.ElapsedMilliseconds
-    VerifiedSlices = $rustJson.report.slices.Count
+    TotalSlices    = $rustJson.report.slices.Count
+    VerifiedSlices = @($rustJson.report.slices | Where-Object { $_.verified }).Count
     OracleRuns     = $rustJson.report.oracle_runs
     CacheHits      = $rustJson.report.oracle_cache_hits
-    VerifiedMs     = $rustJson.report.duration_ms
+    VerifiedMs     = $swRust.ElapsedMilliseconds
     Lossless       = $rustJson.report.lossless_verified
     Oracle         = ($rustJson.report.oracles_used -join ", ")
 }
@@ -161,21 +162,25 @@ process.exit(errors > 0 ? 1 : 0);
     $swTsStatic = [System.Diagnostics.Stopwatch]::StartNew()
     & $Bin --repo $tsRepo --json plan main..HEAD --no-verify --max-loc 12 | Out-Null
     $swTsStatic.Stop()
+    if ($LASTEXITCODE -ne 0) { throw "ts static benchmark failed" }
 
+    $swTs = [System.Diagnostics.Stopwatch]::StartNew()
     $tsRaw = & $Bin --repo $tsRepo --json plan main..HEAD --max-loc 12 --verify-cmd "node check_ts_imports.mjs"
     if ($LASTEXITCODE -ne 0) { throw "TS benchmark failed" }
+    $swTs.Stop()
     $tsJson = $tsRaw | ConvertFrom-Json
 
     $Results += [PSCustomObject]@{
-        Scenario       = "TS Monorepo (Workspace + Barrel + ImportLedger)"
+        Scenario       = "Synthetic TS Monorepo (Workspace + Barrel + ImportLedger)"
         Files          = $tsJson.total_files
         Units          = $tsJson.total_units
         Edges          = $tsJson.graph_edges
         StaticMs       = $swTsStatic.ElapsedMilliseconds
-        VerifiedSlices = $tsJson.report.slices.Count
+        TotalSlices    = $tsJson.report.slices.Count
+        VerifiedSlices = @($tsJson.report.slices | Where-Object { $_.verified }).Count
         OracleRuns     = $tsJson.report.oracle_runs
         CacheHits      = $tsJson.report.oracle_cache_hits
-        VerifiedMs     = $tsJson.report.duration_ms
+        VerifiedMs     = $swTs.ElapsedMilliseconds
         Lossless       = $tsJson.report.lossless_verified
         Oracle         = "node AST/import verifier"
     }
@@ -254,21 +259,25 @@ for p in sorted(root.glob("app/**/*.py")):
     $swPyStatic = [System.Diagnostics.Stopwatch]::StartNew()
     & $Bin --repo $pyRepo --json plan main..HEAD --no-verify --max-loc 8 | Out-Null
     $swPyStatic.Stop()
+    if ($LASTEXITCODE -ne 0) { throw "py static benchmark failed" }
 
+    $swPy = [System.Diagnostics.Stopwatch]::StartNew()
     $pyRaw = & $Bin --repo $pyRepo --json plan main..HEAD --max-loc 8 --verify-cmd "py verify_py.py"
     if ($LASTEXITCODE -ne 0) { throw "Python benchmark failed" }
+    $swPy.Stop()
     $pyJson = $pyRaw | ConvertFrom-Json
 
     $Results += [PSCustomObject]@{
-        Scenario       = "Python Backend (Alembic + ImportLedger + Live Import Check)"
+        Scenario       = "Synthetic Python Backend (Alembic + ImportLedger + Live Import Check)"
         Files          = $pyJson.total_files
         Units          = $pyJson.total_units
         Edges          = $pyJson.graph_edges
         StaticMs       = $swPyStatic.ElapsedMilliseconds
-        VerifiedSlices = $pyJson.report.slices.Count
+        TotalSlices    = $pyJson.report.slices.Count
+        VerifiedSlices = @($pyJson.report.slices | Where-Object { $_.verified }).Count
         OracleRuns     = $pyJson.report.oracle_runs
         CacheHits      = $pyJson.report.oracle_cache_hits
-        VerifiedMs     = $pyJson.report.duration_ms
+        VerifiedMs     = $swPy.ElapsedMilliseconds
         Lossless       = $pyJson.report.lossless_verified
         Oracle         = "py verify_py.py (Alembic + importlib)"
     }
@@ -318,21 +327,25 @@ languages = ["go"]
     $swPolyStatic = [System.Diagnostics.Stopwatch]::StartNew()
     & $Bin --repo $polyRepo --json plan main..HEAD --no-verify --max-loc 4 | Out-Null
     $swPolyStatic.Stop()
+    if ($LASTEXITCODE -ne 0) { throw "poly static benchmark failed" }
 
+    $swPoly = [System.Diagnostics.Stopwatch]::StartNew()
     $polyRaw = & $Bin --repo $polyRepo --json plan main..HEAD --max-loc 4 --jobs 4
     if ($LASTEXITCODE -ne 0) { throw "Polyglot benchmark failed" }
+    $swPoly.Stop()
     $polyJson = $polyRaw | ConvertFrom-Json
 
     $Results += [PSCustomObject]@{
-        Scenario       = "Polyglot Monorepo (TS + Py + Go + Docs, 3 Scoped Oracles)"
+        Scenario       = "Simulated Polyglot Monorepo (TS + Py + Go + Docs, 3 Scoped Oracles)"
         Files          = $polyJson.total_files
         Units          = $polyJson.total_units
         Edges          = $polyJson.graph_edges
         StaticMs       = $swPolyStatic.ElapsedMilliseconds
-        VerifiedSlices = $polyJson.report.slices.Count
+        TotalSlices    = $polyJson.report.slices.Count
+        VerifiedSlices = @($polyJson.report.slices | Where-Object { $_.verified }).Count
         OracleRuns     = $polyJson.report.oracle_runs
         CacheHits      = $polyJson.report.oracle_cache_hits
-        VerifiedMs     = $polyJson.report.duration_ms
+        VerifiedMs     = $swPoly.ElapsedMilliseconds
         Lossless       = $polyJson.report.lossless_verified
         Oracle         = "3 scoped oracles (--jobs 4)"
     }

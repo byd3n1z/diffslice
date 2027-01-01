@@ -24,6 +24,11 @@ case "${OS}:${ARCH}" in
     ;;
 esac
 
+LOCAL="${DIFFSLICE_ARCHIVE_DIR:-}"
+if [ -n "$LOCAL" ] && [ "$VERSION" = latest ]; then
+  echo "Set DIFFSLICE_VERSION to an explicit tag for local archives" >&2
+  exit 1
+fi
 if [ "${VERSION}" = "latest" ]; then
   VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
     | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
@@ -34,17 +39,21 @@ if [ "${VERSION}" = "latest" ]; then
   fi
 fi
 
+[[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]] || { echo "Invalid release tag" >&2; exit 1; }
 ARCHIVE="diffslice-${VERSION}-${TARGET}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
-echo "Downloading ${ARCHIVE}..."
-curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
-curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
-
-EXPECTED="$(grep " ${ARCHIVE}$" "${TMP_DIR}/SHA256SUMS.txt" | awk '{print $1}')"
+if [ -n "$LOCAL" ]; then
+  cp "$LOCAL/$ARCHIVE" "$LOCAL/SHA256SUMS.txt" "$TMP_DIR/"
+else
+  echo "Downloading ${ARCHIVE}..."
+  curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
+  curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
+fi
+EXPECTED="$(awk -v name="$ARCHIVE" '$2 == name {print $1}' "$TMP_DIR/SHA256SUMS.txt")"
 if [ -z "${EXPECTED}" ]; then
   echo "error: ${ARCHIVE} not found in SHA256SUMS.txt" >&2
   exit 1
@@ -67,6 +76,8 @@ if [ "${EXPECTED}" != "${ACTUAL}" ]; then
 fi
 
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"
+BIN="$TMP_DIR/diffslice-$VERSION-$TARGET/diffslice"
+[ -f "$BIN" ] && [ ! -L "$BIN" ] && [ "$("$BIN" --version)" = "diffslice ${VERSION#v}" ] || { echo "Unexpected executable version" >&2; exit 1; }
 mkdir -p "${INSTALL_DIR}"
 install -m 755 "${TMP_DIR}/diffslice-${VERSION}-${TARGET}/diffslice" "${INSTALL_DIR}/diffslice"
 

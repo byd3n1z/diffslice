@@ -470,34 +470,34 @@ fn append_trailers(repo: &GitRepo, opts: &EmitOptions, body: &mut String) {
 }
 
 /// Render a sticky GitHub PR comment (`diffslice plan --format github-comment`) containing the
-/// slice plan table, key AST symbols, a Mermaid slice DAG, cycle warnings, and copy-paste local
-/// split commands.
+/// slice plan table, key AST symbols, a Mermaid slice DAG, and cycle warnings.
 pub fn render_github_pr_comment(out: &PlanOutput<'_>, dag: &DependencyGraph) -> String {
     let mut md = String::new();
     md.push_str("<!-- diffslice-plan -->\n");
     md.push_str("## DiffSlice Stack Plan\n\n");
 
-    let oracle_summary = if out.report.oracles_used.is_empty() {
-        "static AST/DAG".to_string()
-    } else if out.report.oracle_cache_hits > 0 {
-        format!(
-            "{} ({} run(s), {} cache hit(s))",
-            out.report.oracles_used.join(", "),
-            out.report.oracle_runs,
-            out.report.oracle_cache_hits
-        )
+    // Do not forward user-supplied shell commands or raw diagnostics to a PR.
+    let oracle_summary = if out.report.oracle_runs == 0 {
+        "static AST/DAG".to_owned()
     } else {
         format!(
-            "{} ({} run(s))",
-            out.report.oracles_used.join(", "),
-            out.report.oracle_runs
+            "{} run(s), {} cache hit(s)",
+            out.report.oracle_runs, out.report.oracle_cache_hits
         )
     };
-
+    let base = out.range.base_commit.chars().take(12).collect::<String>();
+    let head = out
+        .range
+        .target_commit
+        .as_deref()
+        .unwrap_or("local snapshot")
+        .chars()
+        .take(14)
+        .collect::<String>();
     md.push_str(&format!(
         "Analyzed `{}..{}`: **{} file(s)**, **{} unit(s)**, **{} slice(s)** — verification: **{}** (`{} ms`).\n\n",
-        out.range.base_label,
-        out.range.target_label,
+        base,
+        head,
         out.total_files,
         out.total_units,
         out.report.slices.len(),
@@ -515,7 +515,7 @@ pub fn render_github_pr_comment(out: &PlanOutput<'_>, dag: &DependencyGraph) -> 
         let sym_col = if sym_preview.is_empty() {
             "-".to_string()
         } else {
-            format!("`{}`", format_symbol_list(&sym_preview, 3))
+            crate::insights::markdown(&format_symbol_list(&sym_preview, 3))
         };
         let risk_col = sl
             .risk
@@ -532,29 +532,41 @@ pub fn render_github_pr_comment(out: &PlanOutput<'_>, dag: &DependencyGraph) -> 
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let status = if sl.verified { "VERIFIED" } else { "STATIC" };
+        let status = out
+            .report
+            .evidence
+            .iter()
+            .find(|e| e.index == sl.index && Some(&e.tree_sha) == sl.tree_sha.as_ref())
+            .map(|e| e.result.to_ascii_uppercase())
+            .unwrap_or_else(|| "STATIC".into());
         md.push_str(&format!(
             "| {} | `{}` | `{}` | {} | `+{}/-{}` | {} | `{}` | {} | {} |\n",
             sl.index,
-            sl.slug,
+            crate::explain::diagram_label(&sl.slug),
             sl.layer.slug(),
             sl.files.len(),
             sl.added_lines,
             sl.removed_lines,
             sym_col,
             risk_col,
-            owner_col,
+            crate::insights::markdown(&owner_col),
             status
         ));
     }
 
-    let short_tree = &out.report.target_tree_sha[..out.report.target_tree_sha.len().min(12)];
-    md.push_str(&format!(
-        "\n> Lossless proof verified: `tree(Slice_{}) == tree({})` (`{short_tree}`).\n",
-        out.report.slices.len(),
-        out.range.target_label
-    ));
-
+    if out.report.lossless_verified {
+        let short_tree = out
+            .report
+            .target_tree_sha
+            .chars()
+            .take(12)
+            .collect::<String>();
+        md.push_str(&format!(
+            "\n> Lossless proof verified: tree of slice {} matches the effective target (`{short_tree}`). {} excluded path(s).\n",
+            out.report.slices.len(),
+            out.range.excluded_paths.len()
+        ));
+    }
     // Compact slice-level Mermaid DAG when more than one slice exists.
     if out.report.slices.len() > 1 {
         let mut unit_to_slice: HashMap<usize, usize> = HashMap::new();
@@ -577,7 +589,11 @@ pub fn render_github_pr_comment(out: &PlanOutput<'_>, dag: &DependencyGraph) -> 
         for sl in &out.report.slices {
             md.push_str(&format!(
                 "  S{}[\"{}. {} (+{}/-{})\"]\n",
-                sl.index, sl.index, sl.slug, sl.added_lines, sl.removed_lines
+                sl.index,
+                sl.index,
+                crate::explain::diagram_label(&sl.slug),
+                sl.added_lines,
+                sl.removed_lines
             ));
         }
         for (sf, st) in slice_edges {
@@ -602,12 +618,7 @@ pub fn render_github_pr_comment(out: &PlanOutput<'_>, dag: &DependencyGraph) -> 
     }
 
     md.push_str(
-        "\n<details>\n<summary>Split this PR locally into stacked branches</summary>\n\n```bash\n",
+        "\nReview the exact source revision and exclusions locally. Regenerate and inspect the plan, then preview with `diffslice apply --from-plan plan.json --dry-run` before changing branches.\n",
     );
-    md.push_str(&format!(
-        "diffslice apply {}..{} --emit git-stack --prefix slice/pr\n",
-        out.range.base_label, out.range.target_label
-    ));
-    md.push_str("```\n\n</details>\n");
     md
 }

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::analysis::codeowners::{CodeOwnersMap, SliceRisk, score_slice_risk};
 use crate::analysis::graph::{DependencyGraph, Layer, workspace_root_prefix};
-use crate::config::{RuntimeConfig, path_excluded_from_loc};
+use crate::config::{RuntimeConfig, Strategy, path_excluded_from_loc};
 
 /// A single planned PR / branch layer in the output stack.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,23 +34,18 @@ pub struct PlannedSlice {
 /// Build an initial dependency-respecting, layer-aware slice partition using Tarjan SCC cycle
 /// collapsing and deterministic priority topological packing.
 pub fn initial_partition(dag: &DependencyGraph, cfg: &RuntimeConfig) -> Vec<PlannedSlice> {
-    initial_partition_inner(None, dag, cfg)
+    let use_owners =
+        cfg.respect_codeowners || cfg.strict_owners || cfg.strategy == Strategy::Review;
+    initial_partition_inner(use_owners.then_some(&dag.codeowners), dag, cfg)
 }
 
-/// Like `initial_partition`, additionally loading `.github/CODEOWNERS` when
-/// `cfg.respect_codeowners` is enabled so unrelated owning teams stay cleanly separated.
+/// Compatibility entry point. Ownership is now part of the resolved graph.
 pub fn initial_partition_with_owners(
-    repo_root: &Path,
+    _repo_root: &Path,
     dag: &DependencyGraph,
     cfg: &RuntimeConfig,
 ) -> Vec<PlannedSlice> {
-    let co = if cfg.respect_codeowners {
-        let map = CodeOwnersMap::load(repo_root);
-        (!map.is_empty()).then_some(map)
-    } else {
-        None
-    };
-    initial_partition_inner(co.as_ref(), dag, cfg)
+    initial_partition(dag, cfg)
 }
 
 fn initial_partition_inner(
@@ -100,30 +95,32 @@ fn initial_partition_inner(
         })
         .collect();
 
-    let scc_owner: Vec<String> = scc_units
+    let scc_owner: Vec<_> = scc_units
         .iter()
         .map(|members| {
             codeowners
-                .and_then(|co| {
-                    members
-                        .iter()
-                        .map(|&u| co.primary_owner_key(&dag.units[u].path))
-                        .find(|o| !o.is_empty())
+                .map(|_| {
+                    owner_groups(dag, members)
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                        .join("|")
                 })
                 .unwrap_or_default()
         })
         .collect();
 
-    let scc_key = |sid: usize| -> (Layer, String, String, usize) {
+    let scc_key = |sid: usize| {
         let path = scc_units[sid]
             .iter()
             .map(|&u| dag.units[u].path.clone())
             .min()
             .unwrap_or_default();
-        (scc_layer[sid], scc_owner[sid].clone(), path, sid)
+        let owner_first =
+            (cfg.strict_owners || cfg.strategy == Strategy::Review).then_some(&scc_owner[sid]);
+        (owner_first, scc_layer[sid], &scc_owner[sid], path, sid)
     };
 
-    let mut heap: BinaryHeap<Reverse<(Layer, String, String, usize)>> = BinaryHeap::new();
+    let mut heap = BinaryHeap::new();
     for (sid, &deg) in in_degree.iter().enumerate() {
         if deg == 0 {
             heap.push(Reverse(scc_key(sid)));
@@ -131,7 +128,7 @@ fn initial_partition_inner(
     }
 
     let mut topo_sccs = Vec::with_capacity(num_sccs);
-    while let Some(Reverse((_, _, _, sid))) = heap.pop() {
+    while let Some(Reverse((_, _, _, _, sid))) = heap.pop() {
         topo_sccs.push(sid);
         for &next in &scc_adj[sid] {
             in_degree[next] -= 1;
@@ -162,19 +159,22 @@ fn initial_partition_inner(
                 .is_some_and(|co| !co.is_empty() && co != owner.as_str());
 
         let should_flush = !current_units.is_empty()
-            && (current_layer.is_some_and(|cl| cl != layer)
+            && ((cfg.strategy != Strategy::Compact && current_layer.is_some_and(|cl| cl != layer))
                 || owner_split
                 || current_loc + scc_loc > cfg.max_loc);
 
         if should_flush {
             raw_slices.push(std::mem::take(&mut current_units));
             current_loc = 0;
+            current_owner = None;
         }
 
         current_units.extend_from_slice(members);
         current_loc += scc_loc;
         current_layer = Some(layer);
-        current_owner = Some(owner.clone());
+        if !owner.is_empty() {
+            current_owner = Some(owner.clone());
+        }
     }
 
     if !current_units.is_empty() {
@@ -184,7 +184,7 @@ fn initial_partition_inner(
     // Enforce `--max-slices` by merging adjacent slices with lowest (layer + workspace + LOC) penalty.
     while raw_slices.len() > cfg.max_slices && raw_slices.len() > 1 {
         let mut best_idx = 0usize;
-        let mut best_score = usize::MAX;
+        let mut best_score = (usize::MAX, usize::MAX, usize::MAX, usize::MAX);
 
         for i in 0..(raw_slices.len() - 1) {
             let loc_a: usize = raw_slices[i]
@@ -206,7 +206,20 @@ fn initial_partition_inner(
             } else {
                 5_000
             };
-            let score = layer_penalty + ws_penalty + loc_a + loc_b;
+            let conflicts = if codeowners.is_some() {
+                let left = owner_groups(dag, &raw_slices[i]);
+                let right = owner_groups(dag, &raw_slices[i + 1]);
+                usize::from(!left.is_empty() && !right.is_empty() && left != right)
+            } else {
+                0
+            };
+            let churn = loc_a + loc_b;
+            let over = churn.saturating_sub(cfg.max_loc);
+            let score = match cfg.strategy {
+                Strategy::Review => (conflicts, over, layer_penalty + ws_penalty, churn),
+                Strategy::Compact => (conflicts, over, churn, layer_penalty + ws_penalty),
+                Strategy::Balanced => (conflicts, 0, layer_penalty + ws_penalty + churn, 0),
+            };
             if score < best_score {
                 best_score = score;
                 best_idx = i;
@@ -283,17 +296,71 @@ pub fn finalize_slices(
 
 /// Populate deterministic `CODEOWNERS` ownership lists and review risk scores on every slice.
 pub fn annotate_slices_with_owners_and_risk(
-    repo_root: &Path,
+    _repo_root: &Path,
     dag: &DependencyGraph,
     slices: &mut [PlannedSlice],
 ) {
-    let co = CodeOwnersMap::load(repo_root);
+    let co = &dag.codeowners;
     for slice in slices {
         if !co.is_empty() {
             slice.owners = co.owners_for_files(&slice.files);
         }
         slice.risk = Some(score_slice_risk(dag, slice));
     }
+}
+
+/// Distinct ownership groups, not handles. A single rule with two reviewers
+/// does not imply that two separately owned teams were mixed.
+pub fn owner_groups(dag: &DependencyGraph, units: &[usize]) -> BTreeSet<String> {
+    units
+        .iter()
+        .map(|&u| dag.codeowners.primary_owner_key(&dag.units[u].path))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub fn ownership_warnings(
+    dag: &DependencyGraph,
+    slices: &[PlannedSlice],
+    cfg: &RuntimeConfig,
+) -> Vec<String> {
+    if !cfg.respect_codeowners && cfg.strategy != Strategy::Review {
+        return Vec::new();
+    }
+    slices.iter().filter_map(|s| {
+        let groups=owner_groups(dag,&s.unit_ids);
+        (groups.len()>1).then(||format!("slice {} combines owner groups {:?} across {:?} after ordering and budget constraints",s.index,groups,s.files))
+    }).collect()
+}
+
+pub fn validate_ownership(
+    dag: &DependencyGraph,
+    slices: &[PlannedSlice],
+    cfg: &RuntimeConfig,
+) -> crate::error::Result<()> {
+    if !cfg.strict_owners {
+        return Ok(());
+    }
+    if let Some(w) = dag.codeowners.warnings.first() {
+        return Err(crate::error::DiffSliceError::Config(format!(
+            "strict owner policy: {w}"
+        )));
+    }
+    for s in slices {
+        let owners = owner_groups(dag, &s.unit_ids);
+        if owners.len() > 1 {
+            let lower_bound = slices
+                .iter()
+                .flat_map(|x| owner_groups(dag, &x.unit_ids))
+                .collect::<BTreeSet<_>>()
+                .len();
+            return Err(crate::error::DiffSliceError::Config(format!(
+                "strict owner policy: slice {} mixes {:?} across {:?}. At least {lower_bound} slices required; inspect cycles and --max-slices",
+                s.index, owners, s.files
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn effective_loc(dag: &DependencyGraph, unit_id: usize, exclude_from_loc: &[String]) -> usize {

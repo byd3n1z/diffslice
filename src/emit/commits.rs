@@ -2,7 +2,7 @@ use crate::analysis::graph::DependencyGraph;
 use crate::emit::narrative::build_rich_commit_message;
 use crate::emit::{
     EmitMode, EmitOptions, EmitResult, EmittedLayer, build_stack_markdown, prepare_ref_updates,
-    save_undo_manifest, shell_quote,
+    shell_quote,
 };
 use crate::error::{DiffSliceError, Result};
 use crate::git::{GitRepo, ResolvedRange};
@@ -18,9 +18,39 @@ pub fn emit_commits(
     branch_name: &str,
     opts: &EmitOptions,
 ) -> Result<EmitResult> {
+    emit_commits_mode(
+        repo,
+        range,
+        dag,
+        slices,
+        branch_name,
+        opts,
+        EmitMode::Commits,
+    )
+}
+
+pub fn emit_commits_mode(
+    repo: &GitRepo,
+    range: &ResolvedRange,
+    dag: Option<&DependencyGraph>,
+    slices: &[PlannedSlice],
+    branch_name: &str,
+    opts: &EmitOptions,
+    mode: EmitMode,
+) -> Result<EmitResult> {
     let mut parent_commit = range.base_commit.clone();
     let mut parent_label = range.base_label.clone();
     let mut layers = Vec::with_capacity(slices.len());
+
+    let Some(last) = slices.last() else {
+        return Err(DiffSliceError::Git("cannot apply an empty stack".into()));
+    };
+    let target = [(
+        branch_name.to_string(),
+        format!("dry-run-{:02}", last.index),
+    )];
+    let original = crate::stack::prepare(repo, branch_name, mode, &range.base_commit)?;
+    let (mut updates, _, warnings) = prepare_ref_updates(repo, &target, None, opts.force, false)?;
 
     for (slice_idx, slice) in slices.iter().enumerate() {
         let tree_sha = slice.tree_sha.clone().ok_or_else(|| {
@@ -52,15 +82,17 @@ pub fn emit_commits(
         parent_label = commit_sha[..commit_sha.len().min(8)].to_string();
     }
 
-    let mut warnings = Vec::new();
-    if !opts.dry_run && !layers.is_empty() {
-        let target = vec![(branch_name.to_string(), parent_commit)];
-        let (updates, _pruned, prep_warnings) =
-            prepare_ref_updates(repo, &target, None, opts.force, false)?;
-        warnings.extend(prep_warnings);
-        repo.apply_ref_updates_atomic(&updates, "diffslice: emit commits")?;
-        save_undo_manifest(repo, EmitMode::Commits, &updates)?;
-    }
+    updates[0].new_sha = Some(parent_commit);
+    let ref_plan = super::RefPlan::from_updates(&updates, opts.dry_run)?;
+    crate::stack::apply(
+        repo,
+        &original,
+        mode,
+        &range.base_commit,
+        &layers,
+        &updates,
+        opts.dry_run,
+    )?;
 
     let stack_markdown = build_stack_markdown(&range.base_label, &layers);
     let next_steps = vec![
@@ -73,7 +105,9 @@ pub fn emit_commits(
     ];
 
     Ok(EmitResult {
-        mode: EmitMode::Commits,
+        ref_plan,
+        mode,
+        publication: None,
         dry_run: opts.dry_run,
         layers,
         stack_markdown,

@@ -2,7 +2,7 @@ use crate::analysis::graph::DependencyGraph;
 use crate::emit::narrative::build_rich_commit_message;
 use crate::emit::{
     EmitMode, EmitOptions, EmitResult, EmittedLayer, build_stack_markdown, prepare_ref_updates,
-    save_undo_manifest, shell_quote,
+    shell_quote,
 };
 use crate::error::{DiffSliceError, Result};
 use crate::git::{GitRepo, ResolvedRange};
@@ -22,7 +22,26 @@ pub fn emit_git_stack(
     let mut parent_commit = range.base_commit.clone();
     let mut parent_label = range.base_label.clone();
     let mut layers = Vec::with_capacity(slices.len());
-    let mut branch_commits: Vec<(String, String)> = Vec::with_capacity(slices.len());
+    if slices.is_empty() {
+        return Err(DiffSliceError::Git("cannot apply an empty stack".into()));
+    }
+    let targets: Vec<_> = slices
+        .iter()
+        .map(|s| {
+            (
+                format!("{clean_prefix}/{}", s.slug),
+                format!("dry-run-{:02}", s.index),
+            )
+        })
+        .collect();
+    let original = crate::stack::prepare(repo, clean_prefix, mode, &range.base_commit)?;
+    let (mut updates, pruned_branches, warnings) = prepare_ref_updates(
+        repo,
+        &targets,
+        Some(clean_prefix),
+        opts.force,
+        opts.prune_prefix,
+    )?;
 
     for (slice_idx, slice) in slices.iter().enumerate() {
         let tree_sha = slice.tree_sha.clone().ok_or_else(|| {
@@ -31,11 +50,7 @@ pub fn emit_git_stack(
                 slice.index
             ))
         })?;
-        let branch = if clean_prefix.is_empty() {
-            slice.slug.clone()
-        } else {
-            format!("{clean_prefix}/{}", slice.slug)
-        };
+        let branch = targets[slice_idx].0.clone();
         let msg = build_rich_commit_message(repo, dag, slices, slice_idx, &range.base_label, opts);
         let title = msg.lines().next().unwrap_or(&slice.slug).to_string();
 
@@ -45,7 +60,7 @@ pub fn emit_git_stack(
             repo.commit_tree(&tree_sha, &parent_commit, &msg, opts.gpg_sign)?
         };
 
-        branch_commits.push((branch.clone(), commit_sha.clone()));
+        updates[slice_idx].new_sha = Some(commit_sha.clone());
         layers.push(EmittedLayer {
             index: slice.index,
             slug: slice.slug.clone(),
@@ -60,27 +75,16 @@ pub fn emit_git_stack(
         parent_label = branch;
     }
 
-    let mut warnings = Vec::new();
-    let mut pruned_branches = Vec::new();
-
-    if !opts.dry_run {
-        let prune_scope = if clean_prefix.is_empty() {
-            None
-        } else {
-            Some(clean_prefix)
-        };
-        let (updates, pruned, prep_warnings) = prepare_ref_updates(
-            repo,
-            &branch_commits,
-            prune_scope,
-            opts.force,
-            opts.prune_prefix,
-        )?;
-        warnings.extend(prep_warnings);
-        pruned_branches = pruned;
-        repo.apply_ref_updates_atomic(&updates, "diffslice: emit git-stack")?;
-        save_undo_manifest(repo, mode, &updates)?;
-    }
+    let ref_plan = super::RefPlan::from_updates(&updates, opts.dry_run)?;
+    crate::stack::apply(
+        repo,
+        &original,
+        mode,
+        &range.base_commit,
+        &layers,
+        &updates,
+        opts.dry_run,
+    )?;
 
     let stack_markdown = build_stack_markdown(&range.base_label, &layers);
     let mut next_steps = Vec::new();
@@ -98,7 +102,9 @@ pub fn emit_git_stack(
     }
 
     Ok(EmitResult {
+        ref_plan,
         mode,
+        publication: None,
         dry_run: opts.dry_run,
         layers,
         stack_markdown,

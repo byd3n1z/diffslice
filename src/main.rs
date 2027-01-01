@@ -1,11 +1,15 @@
-use std::collections::{BTreeSet, HashMap};
+use diffslice::cli::{ReportFormat, StackCommand};
+use diffslice::{
+    engine::{self, PlanSession},
+    insights, stack,
+};
+use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser};
 
-use diffslice::analysis::ast::Language;
 use diffslice::analysis::graph::DependencyGraph;
 use diffslice::cli::{
     AbsorbArgs, ApplyArgs, Cli, Commands, ExplainArgs, PlanFormat, RestackArgs, TuiArgs, VerifyArgs,
@@ -19,32 +23,51 @@ use diffslice::emit::glab_stack::emit_glab_stack;
 use diffslice::emit::narrative::render_github_pr_comment;
 use diffslice::emit::restack::{RestackOptions, run_restack};
 use diffslice::emit::skill::{skill_markdown, write_agent_skills};
-use diffslice::emit::{EmitMode, EmitOptions, run_clean, run_undo};
+use diffslice::emit::{EmitMode, EmitOptions, clean_selected, run_undo_preview};
 use diffslice::error::{DiffSliceError, Result};
 use diffslice::explain::{
     ExplainFormat, build_explain_report, render_explain_dot, render_explain_mermaid,
     render_explain_text,
 };
 use diffslice::git::diff::extract_file_diffs;
-use diffslice::git::synth::{PrefixState, verify_lossless_tree, write_prefix_tree};
-use diffslice::git::worktree::{ScratchWorktree, check_interrupted, install_ctrlc_handler};
+
+use diffslice::git::worktree::{check_interrupted, install_ctrlc_handler};
 use diffslice::git::{GitRepo, RangeOptions};
 use diffslice::mcp::run_mcp_stdio_server;
-use diffslice::oracle::{OracleContext, Severity, count_error_signatures, select_oracles};
+use diffslice::oracle::{Severity, count_error_signatures, run_on_commit, select_stack_oracles};
 use diffslice::output::{
-    PlanOutput, SavedPlan, VerifyLayerStatus, VerifyOutput, print_absorb_human, print_clean_human,
+    PlanOutput, VerifyLayerStatus, VerifyOutput, print_absorb_human, print_clean_human,
     print_plan_human, print_restack_human, print_undo_human, print_verify_human,
 };
 use diffslice::planner::absorb::{AbsorbOptions, run_absorb};
-use diffslice::planner::converge::{ConvergeRequest, converge_and_verify};
-use diffslice::planner::partition::{
-    annotate_slices_with_owners_and_risk, initial_partition_with_owners,
-};
+
+use diffslice::planner::partition::initial_partition_with_owners;
+
+fn print_json(value: &impl serde::Serialize) -> Result<()> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value)
+            .map_err(|e| DiffSliceError::Environment(e.to_string()))?
+    );
+    Ok(())
+}
 
 fn main() -> ExitCode {
     install_ctrlc_handler();
-    let cli = Cli::parse();
-    let json_mode = cli.json;
+    let args = std::env::args_os().collect::<Vec<_>>();
+    let json_mode = args.iter().any(|a| a == "--json" || a == "--format=json")
+        || args
+            .windows(2)
+            .any(|a| a[0] == "--format" && a[1] == "json");
+    let cli = match Cli::try_parse_from(args) {
+        Ok(v) => v,
+        Err(e) if json_mode && e.use_stderr() => {
+            let err = DiffSliceError::Config(e.to_string());
+            let _ = print_json(&err.to_json_envelope());
+            return ExitCode::from(4);
+        }
+        Err(e) => e.exit(),
+    };
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(DiffSliceError::VerificationReportedFailure) => ExitCode::from(2),
@@ -91,55 +114,105 @@ fn run(cli: Cli) -> Result<()> {
         Some(p) => p,
         None => std::env::current_dir()?,
     };
+    match &cli.command {
+        Commands::Doctor => return print_json(&insights::doctor(&start_dir)),
+        Commands::Report {
+            from_plan,
+            format,
+            output,
+        } => {
+            let saved = engine::read_recorded(from_plan)?;
+            let rendered = insights::report(&saved, *format == ReportFormat::Html)?;
+            if let Some(path) = output {
+                if path.exists() && path.canonicalize()? == from_plan.canonicalize()? {
+                    return Err(DiffSliceError::Config(
+                        "report output cannot replace the saved plan".into(),
+                    ));
+                }
+                std::fs::write(path, rendered)?;
+            } else {
+                print!("{rendered}");
+            }
+            return Ok(());
+        }
+        Commands::Explain(args) if args.from_plan.is_some() => {
+            let saved = engine::read_recorded(args.from_plan.as_ref().unwrap())?;
+            let format = if cli.json {
+                ExplainFormat::Json
+            } else {
+                args.format
+            };
+            print!(
+                "{}",
+                insights::explain_saved(&saved, format, args.slice, args.path.as_deref())?
+            );
+            return Ok(());
+        }
+        _ => {}
+    }
     let repo = GitRepo::discover(&start_dir)?;
     let repo_cfg = RepoConfig::load_from_repo(&repo.root)?;
 
     match cli.command {
+        Commands::Report { .. } | Commands::Doctor => unreachable!(),
+        Commands::Stack(command) => {
+            let value = match command {
+                StackCommand::List => stack::list(&repo)?,
+                StackCommand::Status { prefix } => stack::status(&repo, prefix.as_deref())?,
+                StackCommand::Adopt {
+                    prefix,
+                    layers,
+                    dry_run,
+                } => stack::adopt(&repo, &prefix, &layers, dry_run)?,
+                StackCommand::History => stack::history(&repo)?,
+            };
+            print_json(&value)
+        }
+        Commands::Check(args) => {
+            let mut cfg = repo_cfg.into_runtime();
+            cfg.policy.validate()?;
+            args.apply_overrides(&mut cfg);
+            let range = repo.resolve_range(&args.source())?;
+            let (total_files, dag, report) = engine::plan(&repo, &range, &cfg)?;
+            let result = insights::check(
+                &PlanOutput {
+                    range: &range,
+                    total_files,
+                    total_units: dag.units.len(),
+                    graph_edges: dag.edge_count,
+                    report: &report,
+                    emit: None,
+                },
+                &cfg.policy,
+                &dag,
+            )?;
+            print_json(&result)?;
+            if result["passed"] != true {
+                return Err(DiffSliceError::VerificationReportedFailure);
+            }
+            Ok(())
+        }
         Commands::Plan(args) => {
             let mut cfg = repo_cfg.into_runtime();
             args.shared.apply_overrides(&mut cfg);
 
-            let range = repo.resolve_range(&RangeOptions {
-                range: args.shared.range.as_deref(),
-                uncommitted: args.shared.uncommitted,
-                staged: args.shared.staged,
-                no_untracked: args.shared.no_untracked,
-                excludes: &args.shared.excludes,
-            })?;
-            let file_diffs = extract_file_diffs(&repo, &range.base_tree, &range.target_tree)?;
-            let changed_paths: Vec<String> = file_diffs.iter().map(|f| f.path.clone()).collect();
-            let dag = DependencyGraph::build(&repo, &range, &file_diffs, &cfg);
-            let initial = initial_partition_with_owners(&repo.root, &dag, &cfg);
-            let (oracles, notes) =
-                select_oracles(&repo.root, &dag.detected_languages, &changed_paths, &cfg);
-            let mut report = converge_and_verify(ConvergeRequest {
-                repo: &repo,
-                range: &range,
-                file_diffs: &file_diffs,
-                dag: &dag,
-                initial_slices: initial,
-                oracles: &oracles,
-                notes,
-                cfg: &cfg,
-            })?;
-
+            let range = repo.resolve_range(&args.shared.source())?;
+            let session = PlanSession::open(&repo, &range, &cfg)?;
+            if args.compare {
+                return print_json(&session.compare()?);
+            }
+            let mut report = session.evaluate(None)?;
             if args.interactive {
-                report.slices = run_tui_session(
-                    &repo,
-                    &range,
-                    &file_diffs,
-                    &dag,
-                    report.slices,
-                    &oracles,
-                    &cfg,
-                )?
-                .1;
+                let Some(edited) = run_tui_session(&session, report.slices, None)? else {
+                    return Ok(());
+                };
+                report = session.evaluate(Some(edited))?;
             }
-
-            if let Some(save_path) = &args.save_plan {
-                write_saved_plan(save_path, &range, file_diffs.len(), &dag, &report)?;
+            if let Some(path) = &args.save_plan {
+                session.save(path, &report)?;
             }
-
+            let file_diffs = &session.files;
+            let dag = session.dag;
             let out = PlanOutput {
                 range: &range,
                 total_files: file_diffs.len(),
@@ -178,7 +251,7 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Verify(args) => run_verify(&repo, repo_cfg.into_runtime(), args, cli.json),
 
         Commands::Undo(args) => {
-            let res = run_undo(&repo, args.force)?;
+            let res = run_undo_preview(&repo, args.force, args.dry_run)?;
             if cli.json {
                 println!(
                     "{}",
@@ -202,12 +275,12 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Clean(args) => {
             let cfg = repo_cfg.into_runtime();
             let prefix = args.prefix.unwrap_or(cfg.branch_prefix);
-            let res = run_clean(
+            let res = clean_selected(
                 &repo,
                 &prefix,
-                args.merged,
                 args.base.as_deref(),
                 args.dry_run,
+                &args.include_unmerged,
             )?;
             if cli.json {
                 println!(
@@ -231,58 +304,31 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
-fn write_saved_plan(
-    save_path: &PathBuf,
-    range: &diffslice::git::ResolvedRange,
-    total_files: usize,
-    dag: &DependencyGraph,
-    report: &diffslice::planner::converge::ConvergenceReport,
-) -> Result<()> {
-    let saved = SavedPlan {
-        schema_version: 1,
-        range: range.clone(),
-        total_files,
-        total_units: dag.units.len(),
-        graph_edges: dag.edge_count,
-        report: report.clone(),
-    };
-    if let Some(parent) = save_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let raw = serde_json::to_string_pretty(&saved)
-        .map_err(|e| DiffSliceError::Environment(e.to_string()))?;
-    std::fs::write(save_path, raw)?;
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
 fn run_tui_session(
-    repo: &GitRepo,
-    range: &diffslice::git::ResolvedRange,
-    file_diffs: &[diffslice::git::diff::FileDiff],
-    dag: &DependencyGraph,
+    session: &PlanSession<'_>,
     slices: Vec<diffslice::planner::partition::PlannedSlice>,
-    oracles: &[Box<dyn diffslice::oracle::Oracle>],
-    cfg: &RuntimeConfig,
-) -> Result<(bool, Vec<diffslice::planner::partition::PlannedSlice>)> {
+    emit: Option<EmitMode>,
+) -> Result<Option<Vec<diffslice::planner::partition::PlannedSlice>>> {
     #[cfg(feature = "tui")]
     {
+        let (oracles, _) = session.checks()?;
         let (outcome, edited) = diffslice::tui::run_interactive_tui(
-            repo, range, file_diffs, dag, slices, oracles, cfg,
+            session.repo,
+            session.range,
+            &session.files,
+            &session.dag,
+            slices,
+            &oracles,
+            session.cfg,
+            emit,
         )?;
-        Ok((
-            outcome == diffslice::tui::TuiOutcome::ApplyConfirmed,
-            edited,
-        ))
+        Ok((outcome != diffslice::tui::TuiOutcome::Cancelled).then_some(edited))
     }
     #[cfg(not(feature = "tui"))]
     {
-        let _ = (repo, range, file_diffs, dag, slices, oracles, cfg);
+        let _ = (session, slices, emit);
         Err(DiffSliceError::Environment(
-            "this diffslice binary was compiled without the `tui` feature (rebuild with `--features tui`)"
-                .to_string(),
+            "this binary was compiled without the tui feature".into(),
         ))
     }
 }
@@ -294,62 +340,23 @@ fn run_tui_cmd(
     json_out: bool,
 ) -> Result<()> {
     args.shared.apply_overrides(&mut cfg);
-    let range = repo.resolve_range(&RangeOptions {
-        range: args.shared.range.as_deref(),
-        uncommitted: args.shared.uncommitted,
-        staged: args.shared.staged,
-        no_untracked: args.shared.no_untracked,
-        excludes: &args.shared.excludes,
-    })?;
-    let file_diffs = extract_file_diffs(repo, &range.base_tree, &range.target_tree)?;
-    let changed_paths: Vec<String> = file_diffs.iter().map(|f| f.path.clone()).collect();
-    let dag = DependencyGraph::build(repo, &range, &file_diffs, &cfg);
-    let mut initial = initial_partition_with_owners(&repo.root, &dag, &cfg);
-    annotate_slices_with_owners_and_risk(&repo.root, &dag, &mut initial);
-    let (oracles, notes) =
-        select_oracles(&repo.root, &dag.detected_languages, &changed_paths, &cfg);
-
-    let (apply_confirmed, mut edited_slices) =
-        run_tui_session(repo, &range, &file_diffs, &dag, initial, &oracles, &cfg)?;
-
-    // Synthesize exact lossless prefix trees for the edited slices.
-    let mut cumulative = Vec::new();
-    let mut last_tree = range.base_tree.clone();
-    for slice in &mut edited_slices {
-        cumulative.extend_from_slice(&slice.unit_ids);
-        let state = PrefixState::build(
-            &file_diffs,
-            &dag.units,
-            &dag.analyses,
-            &dag.old_analyses,
-            &cumulative,
-        );
-        let tree_sha = write_prefix_tree(repo, &range.base_tree, &state)?;
-        slice.tree_sha = Some(tree_sha.clone());
-        last_tree = tree_sha;
+    let range = repo.resolve_range(&args.shared.source())?;
+    if let Some(prefix) = args.prefix {
+        cfg.branch_prefix = prefix;
     }
-    verify_lossless_tree(&last_tree, &range.target_tree)?;
-    annotate_slices_with_owners_and_risk(&repo.root, &dag, &mut edited_slices);
-
-    let report = diffslice::planner::converge::ConvergenceReport {
-        slices: edited_slices,
-        oracles_used: oracles.iter().map(|o| o.name()).collect(),
-        notes,
-        baseline_preexisting_errors: 0,
-        oracle_runs: 0,
-        oracle_cache_hits: 0,
-        events: Vec::new(),
-        lossless_verified: true,
-        target_tree_sha: range.target_tree.clone(),
-        duration_ms: 0,
+    let prefix = cfg.branch_prefix.clone();
+    let session = PlanSession::open(repo, &range, &cfg)?;
+    let Some(edited) = run_tui_session(&session, session.initial(), Some(args.emit))? else {
+        return Ok(());
     };
-
-    if let Some(save_path) = &args.save_plan {
-        write_saved_plan(save_path, &range, file_diffs.len(), &dag, &report)?;
+    let report = session.evaluate(Some(edited))?;
+    engine::write_allowed(&report, args.shared.no_verify)?;
+    if let Some(path) = args.save_plan {
+        session.save(&path, &report)?;
     }
-
-    if apply_confirmed {
-        let prefix = args.prefix.unwrap_or_else(|| cfg.branch_prefix.clone());
+    let file_diffs = session.files;
+    let dag = session.dag;
+    {
         let emit_opts = EmitOptions {
             prefix: prefix.clone(),
             branch: None,
@@ -391,8 +398,6 @@ fn run_tui_cmd(
         } else {
             print_plan_human(&out, false);
         }
-    } else if !json_out {
-        println!("TUI closed without applying changes.");
     }
     Ok(())
 }
@@ -404,6 +409,7 @@ fn run_restack_cmd(
     json_out: bool,
 ) -> Result<()> {
     if let Some(cmd) = args.verify_cmd {
+        cfg.no_verify = false;
         cfg.verify_cmd = Some(cmd);
     }
     if args.no_verify {
@@ -446,6 +452,7 @@ fn run_absorb_cmd(
     json_out: bool,
 ) -> Result<()> {
     if let Some(cmd) = args.verify_cmd {
+        cfg.no_verify = false;
         cfg.verify_cmd = Some(cmd);
     }
     if args.no_verify {
@@ -463,6 +470,7 @@ fn run_absorb_cmd(
         AbsorbOptions {
             prefix: args.prefix.as_deref(),
             explicit_layers: &args.layers,
+            assign: &args.assign,
             staged: args.staged,
             no_untracked: args.no_untracked,
             excludes: &args.excludes,
@@ -498,7 +506,7 @@ fn run_explain(
         excludes: &args.shared.excludes,
     })?;
     let file_diffs = extract_file_diffs(repo, &range.base_tree, &range.target_tree)?;
-    let dag = DependencyGraph::build(repo, &range, &file_diffs, &cfg);
+    let dag = DependencyGraph::build(repo, &range, &file_diffs, &cfg)?;
     let slices = initial_partition_with_owners(&repo.root, &dag, &cfg);
 
     let effective_fmt = if json_out {
@@ -579,7 +587,11 @@ fn run_apply(
 ) -> Result<()> {
     validate_apply_flags(&args)?;
     args.shared.apply_overrides(&mut cfg);
-
+    if args.submit && cfg.no_verify {
+        return Err(DiffSliceError::Config(
+            "remote submission requires verification".into(),
+        ));
+    }
     let prefix = args
         .prefix
         .clone()
@@ -598,34 +610,24 @@ fn run_apply(
     trailers.extend(args.trailers.clone());
 
     let (range, total_files, dag, report) = if let Some(plan_path) = &args.from_plan {
-        load_and_resynthesize_plan(repo, plan_path, &cfg)?
+        if args.shared.range.is_some()
+            || args.shared.staged
+            || args.shared.uncommitted
+            || !args.shared.excludes.is_empty()
+        {
+            return Err(DiffSliceError::Config(
+                "saved source cannot be combined with other source options".into(),
+            ));
+        }
+        engine::replay(repo, plan_path, &mut cfg, &args.shared)?
     } else {
-        let range = repo.resolve_range(&RangeOptions {
-            range: args.shared.range.as_deref(),
-            uncommitted: args.shared.uncommitted,
-            staged: args.shared.staged,
-            no_untracked: args.shared.no_untracked,
-            excludes: &args.shared.excludes,
-        })?;
-        let file_diffs = extract_file_diffs(repo, &range.base_tree, &range.target_tree)?;
-        let changed_paths: Vec<String> = file_diffs.iter().map(|f| f.path.clone()).collect();
-        let dag = DependencyGraph::build(repo, &range, &file_diffs, &cfg);
-        let initial = initial_partition_with_owners(&repo.root, &dag, &cfg);
-        let (oracles, notes) =
-            select_oracles(&repo.root, &dag.detected_languages, &changed_paths, &cfg);
-        let report = converge_and_verify(ConvergeRequest {
-            repo,
-            range: &range,
-            file_diffs: &file_diffs,
-            dag: &dag,
-            initial_slices: initial,
-            oracles: &oracles,
-            notes,
-            cfg: &cfg,
-        })?;
-        (range, file_diffs.len(), dag, report)
+        let range = repo.resolve_range(&args.shared.source())?;
+        let (total, dag, report) = engine::plan(repo, &range, &cfg)?;
+        (range, total, dag, report)
     };
-
+    if !args.dry_run {
+        engine::write_allowed(&report, args.shared.no_verify)?;
+    }
     let emit_opts = EmitOptions {
         prefix: prefix.clone(),
         branch: args.branch.clone(),
@@ -672,61 +674,6 @@ fn run_apply(
     Ok(())
 }
 
-/// Load a saved plan JSON, verify its `base_tree` & `target_tree` still exist, re-synthesize all
-/// prefix trees from the (potentially edited) slice grouping, and strictly enforce the lossless
-/// `tree(Slice_N) == tree(target)` invariant before emitting.
-fn load_and_resynthesize_plan(
-    repo: &GitRepo,
-    plan_path: &PathBuf,
-    cfg: &RuntimeConfig,
-) -> Result<(
-    diffslice::git::ResolvedRange,
-    usize,
-    DependencyGraph,
-    diffslice::planner::converge::ConvergenceReport,
-)> {
-    let raw = std::fs::read_to_string(plan_path)?;
-    let mut saved: SavedPlan = serde_json::from_str(&raw).map_err(|e| {
-        DiffSliceError::Config(format!(
-            "failed to parse saved plan `{}`: {e}",
-            plan_path.display()
-        ))
-    })?;
-
-    let file_diffs = extract_file_diffs(repo, &saved.range.base_tree, &saved.range.target_tree)?;
-    let dag = DependencyGraph::build(repo, &saved.range, &file_diffs, cfg);
-
-    let mut cumulative = Vec::new();
-    let mut last_tree = saved.range.base_tree.clone();
-    for (idx, slice) in saved.report.slices.iter_mut().enumerate() {
-        slice.index = idx + 1;
-        for &uid in &slice.unit_ids {
-            if uid >= dag.units.len() {
-                return Err(DiffSliceError::Config(format!(
-                    "saved plan references out-of-range unit id {uid} (repo diff has {} units)",
-                    dag.units.len()
-                )));
-            }
-        }
-        cumulative.extend_from_slice(&slice.unit_ids);
-        let state = PrefixState::build(
-            &file_diffs,
-            &dag.units,
-            &dag.analyses,
-            &dag.old_analyses,
-            &cumulative,
-        );
-        let tree_sha = write_prefix_tree(repo, &saved.range.base_tree, &state)?;
-        slice.tree_sha = Some(tree_sha.clone());
-        last_tree = tree_sha;
-    }
-
-    verify_lossless_tree(&last_tree, &saved.range.target_tree)?;
-    saved.report.lossless_verified = true;
-
-    Ok((saved.range, file_diffs.len(), dag, saved.report))
-}
-
 fn validate_apply_flags(args: &ApplyArgs) -> Result<()> {
     if args.submit
         && !matches!(
@@ -760,6 +707,7 @@ fn run_verify(
     json_out: bool,
 ) -> Result<()> {
     if let Some(cmd) = args.verify_cmd {
+        cfg.no_verify = false;
         cfg.verify_cmd = Some(cmd);
     }
     if let Some(extra) = args.python_extra_cmd {
@@ -776,49 +724,41 @@ fn run_verify(
         .ok_or_else(|| DiffSliceError::Config("at least one layer ref is required".to_string()))?;
     let top_commit = repo.rev_parse(top_rev)?;
 
-    let base_tree = repo.rev_parse(&format!("{base_commit}^{{tree}}"))?;
-    let top_tree = repo.rev_parse(&format!("{top_commit}^{{tree}}"))?;
-    let diffs = extract_file_diffs(repo, &base_tree, &top_tree)?;
-    let changed_paths: Vec<String> = diffs.iter().map(|f| f.path.clone()).collect();
-    let mut langs = BTreeSet::new();
-    for fd in &diffs {
-        let l = Language::from_path(&fd.path);
-        if l != Language::Other {
-            langs.insert(l);
-        }
+    cfg.no_verify = false;
+    let commits = args
+        .layers
+        .iter()
+        .map(|r| repo.rev_parse(r))
+        .collect::<Result<Vec<_>>>()?;
+    if commits
+        .iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+        != commits.len()
+        || commits.contains(&base_commit)
+    {
+        return Err(DiffSliceError::Config(
+            "duplicate layer or base in stack".into(),
+        ));
     }
-
-    let (oracles, _notes) = select_oracles(&repo.root, &langs, &changed_paths, &cfg);
+    let (oracles, _notes) = select_stack_oracles(repo, &base_commit, &commits, &cfg)?;
     if oracles.is_empty() {
         return Err(DiffSliceError::Oracle(
             "no compiler oracle detected; pass `--verify-cmd \"<cmd>\"`".to_string(),
         ));
     }
 
-    let wt = ScratchWorktree::create(repo, &top_commit, &cfg.link_paths)?;
-    let root_venv = wt.root_venv_dir();
-    let pycache_dir = wt.pycache_dir().to_path_buf();
-    let cargo_target_dir = repo.git_dir.join("diffslice").join("cargo-target");
-
     let mut baseline_counts: HashMap<String, usize> = HashMap::new();
     let mut baseline_exit_codes: HashMap<String, i32> = HashMap::new();
 
     for oracle in &oracles {
         check_interrupted()?;
-        let ctx = OracleContext {
-            worktree_root: &wt.path,
-            repo_root: &repo.root,
-            root_venv: root_venv.as_deref(),
-            pycache_dir: &pycache_dir,
-            cargo_target_dir: &cargo_target_dir,
-            timeout_secs: cfg.oracle_timeout_secs,
-        };
-        let outcome = oracle.run(&ctx)?;
+        let outcome = run_on_commit(repo, &top_commit, oracle.as_ref(), &cfg)?;
         let err_count = outcome.error_diagnostics().count();
         if outcome.exit_code != 0 && (err_count == 0 || args.strict) {
             return Err(DiffSliceError::Oracle(format!(
-                "Top layer `{top_rev}` fails oracle `{}` (exit {}):\n{}",
-                outcome.oracle_name, outcome.exit_code, outcome.raw_output_snippet
+                "Top layer `{top_rev}` fails oracle `{}` (exit {})",
+                outcome.oracle_name, outcome.exit_code
             )));
         }
         baseline_exit_codes.insert(outcome.oracle_name.clone(), outcome.exit_code);
@@ -828,28 +768,15 @@ fn run_verify(
             }
         }
     }
-    wt.purge_generated_artifacts();
 
     let mut statuses = Vec::with_capacity(args.layers.len());
     let mut all_passed = true;
     let mut prev_commit = base_commit.clone();
 
-    for rev in &args.layers {
+    for (rev, commit_sha) in args.layers.iter().zip(commits) {
         check_interrupted()?;
-        let commit_sha = repo.rev_parse(rev)?;
-        let ancestry_ok = repo.is_ancestor(&prev_commit, &commit_sha);
-
-        let out = std::process::Command::new("git")
-            .current_dir(&wt.path)
-            .args(["checkout", "--force", "--detach", &commit_sha])
-            .output()
-            .map_err(|e| DiffSliceError::Git(format!("scratch checkout failed: {e}")))?;
-        if !out.status.success() {
-            return Err(DiffSliceError::Git(
-                String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            ));
-        }
-
+        let parent = repo.git_readonly_text(&["show", "-s", "--format=%P", &commit_sha])?;
+        let ancestry_ok = parent.trim() == prev_commit;
         let mut new_errors = 0usize;
         let mut opaque_fail = false;
         let mut sample_error = if !ancestry_ok {
@@ -863,15 +790,7 @@ fn run_verify(
 
         for oracle in &oracles {
             check_interrupted()?;
-            let ctx = OracleContext {
-                worktree_root: &wt.path,
-                repo_root: &repo.root,
-                root_venv: root_venv.as_deref(),
-                pycache_dir: &pycache_dir,
-                cargo_target_dir: &cargo_target_dir,
-                timeout_secs: cfg.oracle_timeout_secs,
-            };
-            let outcome = oracle.run(&ctx)?;
+            let outcome = run_on_commit(repo, &commit_sha, oracle.as_ref(), &cfg)?;
             total_ms += outcome.duration_ms;
 
             let mut seen_this_run: HashMap<String, usize> = HashMap::new();
@@ -890,7 +809,8 @@ fn run_verify(
                 if *seen > allowed {
                     layer_new += 1;
                     if sample_error.is_none() {
-                        sample_error = Some(d.raw_line);
+                        sample_error =
+                            Some(format!("{} reported a new diagnostic", outcome.oracle_name));
                     }
                 }
             }
@@ -901,16 +821,17 @@ fn run_verify(
                 .copied()
                 .unwrap_or(0);
             if outcome.exit_code != 0
-                && (total_errors_here == 0 || (baseline_exit == 0 && layer_new == 0))
+                && (total_errors_here == 0 || outcome.exit_code != baseline_exit)
             {
                 opaque_fail = true;
                 if sample_error.is_none() {
-                    sample_error = Some(outcome.raw_output_snippet);
+                    sample_error = Some(format!(
+                        "{} exited with code {}",
+                        outcome.oracle_name, outcome.exit_code
+                    ));
                 }
             }
         }
-
-        wt.purge_generated_artifacts();
 
         let passed = ancestry_ok && new_errors == 0 && !opaque_fail;
         if !passed {
@@ -927,8 +848,6 @@ fn run_verify(
         });
         prev_commit = commit_sha;
     }
-
-    wt.cleanup()?;
 
     let verify_out = VerifyOutput {
         base: args.base,

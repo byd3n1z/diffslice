@@ -67,8 +67,59 @@ pub struct EmittedLayer {
     pub title: String,
 }
 
+/// Planned local changes. New commit OIDs are deliberately omitted until
+/// the actual commit has been created (its signature and date can vary).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum RefPlan {
+    Create {
+        reference: String,
+        new_oid: Option<String>,
+    },
+    Update {
+        reference: String,
+        expected_oid: String,
+        new_oid: Option<String>,
+    },
+    Delete {
+        reference: String,
+        expected_oid: String,
+    },
+}
+
+impl RefPlan {
+    pub(crate) fn from_updates(updates: &[RefUpdate], dry_run: bool) -> Result<Vec<Self>> {
+        updates
+            .iter()
+            .map(|u| {
+                let reference = u.full_ref.clone();
+                let new_oid = u.new_sha.clone().filter(|_| !dry_run);
+                Ok(match (&u.old_sha, &u.new_sha) {
+                    (None, Some(_)) => Self::Create { reference, new_oid },
+                    (Some(old), Some(_)) => Self::Update {
+                        reference,
+                        expected_oid: old.clone(),
+                        new_oid,
+                    },
+                    (Some(old), None) => Self::Delete {
+                        reference,
+                        expected_oid: old.clone(),
+                    },
+                    (None, None) => {
+                        return Err(DiffSliceError::Git(
+                            "delete requires an expected old OID".into(),
+                        ));
+                    }
+                })
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmitResult {
+    #[serde(default)]
+    pub ref_plan: Vec<RefPlan>,
     pub mode: EmitMode,
     pub dry_run: bool,
     pub layers: Vec<EmittedLayer>,
@@ -77,23 +128,24 @@ pub struct EmitResult {
     pub next_steps: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pruned_branches: Vec<String>,
-}
-
-/// Persisted manifest in `.git/diffslice/last-apply.json` powering `diffslice undo`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UndoManifest {
-    pub mode: EmitMode,
-    pub updates: Vec<RefUpdate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<forges::PublishPlan>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UndoResult {
+    #[serde(default)]
+    pub ref_plan: Vec<RefPlan>,
+    pub dry_run: bool,
     pub reverted_refs: Vec<String>,
     pub deleted_refs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CleanResult {
+    #[serde(default)]
+    pub ref_plan: Vec<RefPlan>,
+    pub unmanaged: Vec<String>,
     pub prefix: String,
     pub dry_run: bool,
     pub merged_only: bool,
@@ -217,9 +269,28 @@ pub fn prepare_ref_updates(
     let mut updates = Vec::new();
     let mut warnings = Vec::new();
     let mut target_set = BTreeSet::new();
+    let names =
+        repo.git_readonly_text(&["for-each-ref", "--format=%(refname:strip=2)", "refs/heads"])?;
+    let mut occupied: BTreeSet<_> = names.lines().collect();
 
     for (branch, new_sha) in target_commits {
         repo.validate_branch_name(branch)?;
+        // Git cannot hold both "a" and "a/b". Reject that namespace
+        // collision on dry runs too, even for two newly generated names.
+        let directory = format!("{branch}/");
+        if branch
+            .match_indices('/')
+            .any(|(i, _)| occupied.contains(&branch[..i]))
+            || occupied
+                .range(directory.as_str()..)
+                .next()
+                .is_some_and(|b| b.starts_with(&directory))
+        {
+            return Err(DiffSliceError::Git(format!(
+                "branch namespace collision for {branch}"
+            )));
+        }
+        occupied.insert(branch.as_str());
         if checked_out.contains(branch) {
             return Err(DiffSliceError::Git(format!(
                 "refusing to overwrite branch `{branch}` because it is currently checked out in a worktree. Switch branches or pick a different `--prefix` / `--branch`."
@@ -232,7 +303,11 @@ pub fn prepare_ref_updates(
                 "branch `{branch}` already exists. Pass `--force` to overwrite existing branches or choose a new `--prefix` / `--branch`."
             )));
         }
-        target_set.insert(branch.clone());
+        if !target_set.insert(branch.clone()) {
+            return Err(DiffSliceError::Git(format!(
+                "duplicate branch target: {branch}"
+            )));
+        }
         updates.push(RefUpdate {
             full_ref,
             new_sha: Some(new_sha.clone()),
@@ -241,193 +316,144 @@ pub fn prepare_ref_updates(
     }
 
     let mut pruned_branches = Vec::new();
-    if let Some(prefix) = prefix_for_prune {
-        let existing_under_prefix = repo.list_branches_with_prefix(prefix)?;
-        let stale: Vec<String> = existing_under_prefix
-            .into_iter()
-            .filter(|b| !target_set.contains(b))
-            .collect();
-        if !stale.is_empty() {
-            if prune_prefix {
-                for b in stale {
-                    if checked_out.contains(&b) {
-                        warnings.push(format!(
-                            "Skipped pruning stale branch `{b}` because it is checked out."
-                        ));
-                        continue;
-                    }
-                    let full_ref = format!("refs/heads/{b}");
-                    let old_sha = repo.ref_sha(&full_ref);
-                    updates.push(RefUpdate {
-                        full_ref,
-                        new_sha: None,
-                        old_sha,
-                    });
-                    pruned_branches.push(b);
-                }
-            } else {
-                warnings.push(format!(
-                    "Found {} stale branch(es) under `{prefix}/*` from an earlier run ({}). Pass `--prune-prefix` to remove them automatically.",
-                    stale.len(),
-                    stale.join(", ")
-                ));
+    if let Some(prefix) = prefix_for_prune
+        && let Some(state) = crate::stack::managed(repo, prefix)?
+    {
+        for layer in state.layers {
+            let b = layer.branch;
+            if target_set.contains(&b) {
+                continue;
             }
+            if !prune_prefix {
+                warnings.push(format!(
+                    "Kept previous branch {b} outside the replacement stack."
+                ));
+                continue;
+            }
+            if checked_out.contains(&b) {
+                return Err(DiffSliceError::Git(format!(
+                    "cannot prune checked out branch {b}"
+                )));
+            }
+            let full_ref = format!("refs/heads/{b}");
+            if repo.ref_sha(&full_ref).as_ref() != Some(&layer.tip) {
+                return Err(DiffSliceError::Git(format!(
+                    "cannot prune moved or missing branch {b}"
+                )));
+            }
+            updates.push(RefUpdate {
+                full_ref,
+                new_sha: None,
+                old_sha: Some(layer.tip),
+            });
+            pruned_branches.push(b);
         }
     }
-
     Ok((updates, pruned_branches, warnings))
 }
 
-pub fn save_undo_manifest(repo: &GitRepo, mode: EmitMode, updates: &[RefUpdate]) -> Result<()> {
-    let dir = repo.git_dir.join("diffslice");
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join("last-apply.json");
-    let manifest = UndoManifest {
-        mode,
-        updates: updates.to_vec(),
-    };
-    let json = serde_json::to_string_pretty(&manifest)
-        .map_err(|e| DiffSliceError::Environment(e.to_string()))?;
-    std::fs::write(path, json)?;
-    Ok(())
-}
-
-/// Atomically revert the last `diffslice apply` operation recorded in `.git/diffslice/last-apply.json`.
 pub fn run_undo(repo: &GitRepo, force: bool) -> Result<UndoResult> {
-    let path = repo.git_dir.join("diffslice").join("last-apply.json");
-    if !path.is_file() {
-        return Err(DiffSliceError::Git(
-            "no previous `diffslice apply` manifest found to undo".to_string(),
-        ));
-    }
-    let raw = std::fs::read_to_string(&path)?;
-    let manifest: UndoManifest = serde_json::from_str(&raw)
-        .map_err(|e| DiffSliceError::Config(format!("invalid undo manifest: {e}")))?;
-
-    let checked_out = repo.checked_out_branches()?;
-    let mut reverse_updates = Vec::new();
-    let mut reverted_refs = Vec::new();
-    let mut deleted_refs = Vec::new();
-
-    for u in manifest.updates.iter().rev() {
-        let short = u
-            .full_ref
-            .strip_prefix("refs/heads/")
-            .unwrap_or(&u.full_ref)
-            .to_string();
-        if checked_out.contains(&short) {
-            return Err(DiffSliceError::Git(format!(
-                "cannot undo `{short}` because it is currently checked out; switch branches first"
-            )));
-        }
-
-        let current_sha = repo.ref_sha(&u.full_ref);
-        if !force && current_sha != u.new_sha {
-            return Err(DiffSliceError::Git(format!(
-                "branch `{short}` has moved since `diffslice apply`; pass `--force` to undo anyway"
-            )));
-        }
-
-        match &u.old_sha {
-            Some(prev) => {
-                reverted_refs.push(short);
-                reverse_updates.push(RefUpdate {
-                    full_ref: u.full_ref.clone(),
-                    new_sha: Some(prev.clone()),
-                    old_sha: current_sha,
-                });
-            }
-            None => {
-                if current_sha.is_some() {
-                    deleted_refs.push(short);
-                    reverse_updates.push(RefUpdate {
-                        full_ref: u.full_ref.clone(),
-                        new_sha: None,
-                        old_sha: current_sha,
-                    });
-                }
-            }
-        }
-    }
-
-    repo.apply_ref_updates_atomic(&reverse_updates, "diffslice: undo last apply")?;
-    let _ = std::fs::remove_file(&path);
-
-    Ok(UndoResult {
-        reverted_refs,
-        deleted_refs,
-    })
+    run_undo_preview(repo, force, false)
 }
 
-/// Safely delete stale or merged local stack branches under `<prefix>/*` using atomic ref updates,
-/// never deleting any currently checked-out branch.
+/// Even --force cannot overwrite a branch that advanced after the recorded operation.
+pub fn run_undo_preview(repo: &GitRepo, _force: bool, dry_run: bool) -> Result<UndoResult> {
+    crate::stack::undo(repo, dry_run)
+}
+
 pub fn run_clean(
     repo: &GitRepo,
     prefix: &str,
-    merged_only: bool,
+    _merged_only: bool,
     base_override: Option<&str>,
     dry_run: bool,
 ) -> Result<CleanResult> {
-    let clean_prefix = prefix.trim_end_matches('/');
-    if clean_prefix.is_empty() {
-        return Err(DiffSliceError::Config(
-            "`--prefix` must not be empty when running `diffslice clean`".to_string(),
+    clean_selected(repo, prefix, base_override, dry_run, &[])
+}
+
+/// Prefix matching alone never establishes ownership. By default remove only
+/// merged managed layers. Explicit branch names can opt in to unmerged cleanup.
+pub fn clean_selected(
+    repo: &GitRepo,
+    prefix: &str,
+    base_override: Option<&str>,
+    dry_run: bool,
+    explicit_unmerged: &[String],
+) -> Result<CleanResult> {
+    let prefix = prefix.trim_end_matches('/');
+    let Some(before) = crate::stack::managed(repo, prefix)? else {
+        return Err(DiffSliceError::Git(format!(
+            "no managed stack under {prefix}; use stack list or stack adopt"
+        )));
+    };
+    let base = match base_override {
+        Some(s) => s.to_string(),
+        None => repo.default_base_ref()?,
+    };
+    let base_sha = repo.rev_parse(&base)?;
+    let checked = repo.checked_out_branches()?;
+    let mut picked: BTreeSet<_> = explicit_unmerged.iter().cloned().collect();
+    let mut report = CleanResult {
+        ref_plan: vec![],
+        prefix: prefix.to_owned(),
+        dry_run,
+        merged_only: picked.is_empty(),
+        deleted_branches: vec![],
+        kept_unmerged: vec![],
+        skipped_checked_out: vec![],
+        unmanaged: repo
+            .list_branches_with_prefix(prefix)?
+            .into_iter()
+            .filter(|b| !before.layers.iter().any(|l| &l.branch == b))
+            .collect(),
+    };
+    let mut after = before.clone();
+    after.layers.clear();
+    let mut updates = Vec::new();
+    for layer in &before.layers {
+        let name = &layer.branch;
+        let full_ref = format!("refs/heads/{name}");
+        let tip = repo.ref_sha(&full_ref);
+        if tip.as_ref() != Some(&layer.tip) {
+            return Err(DiffSliceError::Git(format!(
+                "missing or moved branch {name}; review stack status first"
+            )));
+        }
+        let selected = picked.remove(name);
+        if checked.contains(name) {
+            report.skipped_checked_out.push(name.clone());
+        } else if !selected && !repo.is_ancestor(&layer.tip, &base_sha) {
+            report.kept_unmerged.push(name.clone());
+        } else {
+            report.deleted_branches.push(name.clone());
+            updates.push(RefUpdate {
+                full_ref,
+                old_sha: tip,
+                new_sha: None,
+            });
+            continue;
+        }
+        after.layers.push(layer.clone());
+    }
+    if !picked.is_empty() {
+        return Err(DiffSliceError::Git(
+            "explicit deletion requires managed branch names".into(),
         ));
     }
-
-    let branches = repo.list_branches_with_prefix(clean_prefix)?;
-    let checked_out = repo.checked_out_branches()?;
-
-    let base_commit = if merged_only {
-        let base_ref = match base_override {
-            Some(b) => b.to_string(),
-            None => repo.default_base_ref()?,
-        };
-        Some(repo.rev_parse(&base_ref)?)
-    } else {
-        None
-    };
-
-    let mut updates = Vec::new();
-    let mut deleted_branches = Vec::new();
-    let mut skipped_checked_out = Vec::new();
-    let mut kept_unmerged = Vec::new();
-
-    for branch in branches {
-        if checked_out.contains(&branch) {
-            skipped_checked_out.push(branch);
-            continue;
+    if !updates.is_empty() {
+        if after.layers.windows(2).any(|p| p[0].tip != p[1].parent) {
+            return Err(DiffSliceError::Git(
+                "cleanup would leave a gap in the stack".into(),
+            ));
         }
-        let full_ref = format!("refs/heads/{branch}");
-        let Some(old_sha) = repo.ref_sha(&full_ref) else {
-            continue;
-        };
-        if let Some(ref base_sha) = base_commit
-            && !repo.is_ancestor(&old_sha, base_sha)
-        {
-            kept_unmerged.push(branch);
-            continue;
+        if let Some(first) = after.layers.first() {
+            after.base_commit = first.parent.clone()
         }
-        deleted_branches.push(branch);
-        updates.push(RefUpdate {
-            full_ref,
-            new_sha: None,
-            old_sha: Some(old_sha),
-        });
+        let remaining = (!after.layers.is_empty()).then_some(&after);
+        report.ref_plan = RefPlan::from_updates(&updates, dry_run)?;
+        crate::stack::publish(repo, Some(&before), remaining, "clean", &updates, dry_run)?;
     }
-
-    if !dry_run && !updates.is_empty() {
-        repo.apply_ref_updates_atomic(&updates, "diffslice: clean stack branches")?;
-    }
-
-    Ok(CleanResult {
-        prefix: clean_prefix.to_string(),
-        dry_run,
-        merged_only,
-        deleted_branches,
-        skipped_checked_out,
-        kept_unmerged,
-    })
+    Ok(report)
 }
 
 pub fn strip_remote_prefix(base_label: &str) -> String {

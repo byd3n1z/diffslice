@@ -2,6 +2,42 @@
 
 All notable changes to `diffslice` are documented in this file.
 
+## [0.5.0] – Unreleased
+
+### Planning and verification
+
+- Saved plans now carry a versioned unit dictionary and a reproducible plan ID. Applying an edited plan reconstructs every prefix, rejects duplicate or missing units, preserves dependency cycles and rechecks the requested order.
+- The planner reads manifests and ownership from selected Git trees. Use `--base-owners` for trusted PR ownership and `--owner-policy strict` to enforce team boundaries. Compare the balanced, review and compact strategies without starting a compiler.
+- Commit exclusions now affect the effective target. Working-tree snapshots preserve staged additions with `--no-untracked`. Native Git object IDs support both SHA-1 and SHA-256 repositories.
+- Every layer records its tree, check names, coverage and outcome. Static planning, partial coverage and accepted baseline diagnostics no longer count as clean compiler results. Reuse is limited to eligible Rust checks of the same full tree within a single run.
+- Each check runs in its own scratch worktree. Timeouts and cancellation stop child processes. A cleanup failure retains the affected directory for inspection. Excess output fails the check if the diagnostic stream cannot be read completely.
+
+### Stack operations
+
+- Branch updates, stack metadata and undo history use a single Git ref transaction. The registry is shared across worktrees. Preview reports branch collisions, checked-out branches and pruning decisions before publishing local refs.
+- `absorb` can route two changes from one file to different layers. It requires a matching checkout and explicit assignments for ambiguous changes. `restack` validates the chain and retains author information.
+- Local undo checks expected tips. It cannot reverse a push or delete a PR. Review provider steps before requesting submission. Manual steps stay explicit.
+
+### Review and automation
+
+- Use `explain --from-plan` for the recorded final grouping and `report` for offline Markdown or HTML. Use `check` for a machine-readable policy decision.
+- Interactive edits invalidate stale verification. MCP writes require a matching, unexpired single-use preview in the same session.
+- The release workflow builds packages only after testing the same commit. The [regression index](tests/REGRESSIONS.md) and [field protocol](BENCHMARKS.md) describe the checks and their scope.
+
+### Upgrade from 0.4.x
+
+- Keep the original plan file. Rebuild it with `plan --save-plan` if its source tree, split options or units cannot be reconstructed. Treat saved checks as historical. Recheck edited groups before writing branches.
+- Inspect `stack status` first. A previous undo manifest may describe only the last changed branch. For an existing chain preview `stack adopt --prefix slice --dry-run slice/01-types slice/02-core`, substituting all actual branches in order. Inspect the chain before omitting `--dry-run`.
+- Preview `clean --dry-run` before updating cleanup scripts. Prefix matching alone no longer establishes ownership. Use `stack history` and `undo --dry-run` with the same version that created the operation. An older binary cannot interpret the new state.
+- Check the effective source tree when using `--exclude` on commit ranges. Static analysis never implies verified compilation. Consult the per-slice evidence and the coverage of required checks.
+- Update MCP clients to preview changes before confirming them. Recreate expired previews and review any changed source or destination.
+- The GitHub Action now defaults to static analysis and a job summary. Opt in separately to checks and comments for trusted same-repository PRs. See [the security model](SECURITY.md).
+- Windows installation no longer changes the user's PATH by default. Set `DIFFSLICE_ADD_TO_PATH=1` to opt in.
+
+### Review workflow
+
+Use `doctor` for environment diagnostics, `plan --compare` for static alternatives and `report --from-plan plan.json` to share a review. Try the [local demo](scripts/demo.py) in a disposable repository.
+
 ## [0.4.0] - 2027-01-01
 
 ### Fixed

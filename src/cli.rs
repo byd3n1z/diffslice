@@ -36,6 +36,22 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Describe the local repository, tool availability and configuration.
+    Doctor,
+    /// Evaluate a freshly computed plan against [policy] in .diffslice.toml.
+    Check(SharedSliceArgs),
+    /// Render an offline review from a saved plan without executing checks.
+    Report {
+        #[arg(long)]
+        from_plan: PathBuf,
+        #[arg(long,value_enum,default_value_t=ReportFormat::Markdown)]
+        format: ReportFormat,
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+    },
+    /// Inspect managed stacks or adopt existing branches.
+    #[command(subcommand)]
+    Stack(StackCommand),
     /// Analyze a diff, verify each intermediate slice with compiler oracles, and print the plan.
     Plan(PlanArgs),
 
@@ -45,7 +61,7 @@ pub enum Commands {
     /// Verify that an existing sequence of Git branches/commits descends linearly and compiles at every layer.
     Verify(VerifyArgs),
 
-    /// Atomically undo the last `diffslice apply`, `restack`, or `absorb` ref changes recorded in `.git/diffslice/last-apply.json`.
+    /// Atomically undo the last `diffslice apply`, `restack`, or `absorb` ref changes from the local operation journal.
     Undo(UndoArgs),
 
     /// Rebase an active stack onto an updated base or amended lower branch, verifying every layer with compiler oracles.
@@ -75,6 +91,18 @@ pub enum Commands {
 
 #[derive(Debug, Clone, Args)]
 pub struct SharedSliceArgs {
+    /// Choose a partitioning objective.
+    #[arg(long, value_enum)]
+    pub strategy: Option<crate::config::Strategy>,
+    /// Control verification reuse within this invocation.
+    #[arg(long, value_enum)]
+    pub cache: Option<CacheMode>,
+    /// Resolve CODEOWNERS against the trusted base instead of the proposed target.
+    #[arg(long)]
+    pub base_owners: bool,
+    /// Require exclusive owner boundaries or treat them as preferences.
+    #[arg(long, value_enum, conflicts_with = "no_respect_codeowners")]
+    pub owner_policy: Option<OwnerPolicy>,
     /// Git commit range (e.g. `main..HEAD`). Auto-detects CI base / `origin/HEAD` / `main` if omitted.
     pub range: Option<String>,
 
@@ -103,7 +131,7 @@ pub struct SharedSliceArgs {
     pub max_slices: Option<usize>,
 
     /// Custom shell verification command overriding auto-detected language oracles.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "no_verify")]
     pub verify_cmd: Option<String>,
 
     /// Optional extra verification command for Python (e.g. `pytest --collect-only`).
@@ -111,11 +139,11 @@ pub struct SharedSliceArgs {
     pub python_extra_cmd: Option<String>,
 
     /// Skip compiler-oracle verification and emit the fast static AST/graph partition only.
-    #[arg(long, overrides_with = "verify")]
+    #[arg(long, conflicts_with = "verify")]
     pub no_verify: bool,
 
     /// Explicitly enable compiler-oracle verification (overrides `no_verify = true` in `.diffslice.toml`).
-    #[arg(long, overrides_with = "no_verify")]
+    #[arg(long)]
     pub verify: bool,
 
     /// Keep test files colocated in the same slice as the source module they test.
@@ -156,7 +184,30 @@ pub struct SharedSliceArgs {
 }
 
 impl SharedSliceArgs {
+    pub fn source(&self) -> crate::git::RangeOptions<'_> {
+        crate::git::RangeOptions {
+            range: self.range.as_deref(),
+            staged: self.staged,
+            uncommitted: self.uncommitted,
+            no_untracked: self.no_untracked,
+            excludes: &self.excludes,
+        }
+    }
     pub fn apply_overrides(&self, cfg: &mut RuntimeConfig) {
+        if let Some(v) = self.strategy {
+            cfg.strategy = v;
+        }
+        if let Some(v) = self.cache {
+            cfg.cache = v == CacheMode::On;
+        }
+        cfg.base_owners |= self.base_owners;
+        if let Some(v) = self.owner_policy {
+            cfg.strict_owners = v == OwnerPolicy::Strict;
+            cfg.respect_codeowners = true;
+        }
+        if self.no_respect_codeowners {
+            cfg.strict_owners = false;
+        }
         if let Some(v) = self.max_loc {
             cfg.max_loc = v.max(1);
         }
@@ -171,7 +222,7 @@ impl SharedSliceArgs {
         }
         if self.no_verify {
             cfg.no_verify = true;
-        } else if self.verify {
+        } else if self.verify || self.verify_cmd.is_some() {
             cfg.no_verify = false;
         }
         if self.colocate_tests {
@@ -203,6 +254,9 @@ impl SharedSliceArgs {
 
 #[derive(Debug, Args)]
 pub struct PlanArgs {
+    /// Compare deduplicated static candidates. Does not run compilers or write a plan.
+    #[arg(long, conflicts_with_all=["save_plan","interactive","verify_cmd","verify","strategy"])]
+    pub compare: bool,
     #[command(flatten)]
     pub shared: SharedSliceArgs,
 
@@ -224,7 +278,7 @@ pub struct ApplyArgs {
     #[command(flatten)]
     pub shared: SharedSliceArgs,
 
-    /// Apply a previously saved (and optionally customized) JSON plan file without re-running cold oracles.
+    /// Apply a previously saved (and optionally customized) JSON plan file after validation and fresh verification.
     #[arg(long)]
     pub from_plan: Option<PathBuf>,
 
@@ -317,6 +371,8 @@ pub struct VerifyArgs {
 
 #[derive(Debug, Args)]
 pub struct UndoArgs {
+    #[arg(long)]
+    pub dry_run: bool,
     /// Revert even if emitted branches were moved manually after `diffslice apply`.
     #[arg(short, long)]
     pub force: bool,
@@ -324,7 +380,7 @@ pub struct UndoArgs {
 
 #[derive(Debug, Args)]
 pub struct RestackArgs {
-    /// Explicit ordered stack branches to restack (auto-discovers from last-apply / `--prefix` if omitted).
+    /// Explicit ordered stack branches to restack (auto-discovers from stack state / `--prefix` if omitted).
     pub layers: Vec<String>,
 
     /// Branch prefix to discover stack branches (defaults to `.diffslice.toml` `branch_prefix` or `slice`).
@@ -336,7 +392,7 @@ pub struct RestackArgs {
     pub onto: Option<String>,
 
     /// Custom verification command overriding auto-detected language oracles.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "no_verify")]
     pub verify_cmd: Option<String>,
 
     /// Skip compiler-oracle verification of rebased layers.
@@ -358,7 +414,10 @@ pub struct RestackArgs {
 
 #[derive(Debug, Args)]
 pub struct AbsorbArgs {
-    /// Explicit ordered stack branches to absorb into (auto-discovers from last-apply / `--prefix` if omitted).
+    /// Resolve ambiguous ownership explicitly (one-based).
+    #[arg(long, value_name = "PATH[#HUNK]=LAYER")]
+    pub assign: Vec<String>,
+    /// Explicit ordered stack branches to absorb into (auto-discovers from stack state / `--prefix` if omitted).
     pub layers: Vec<String>,
 
     /// Branch prefix to discover active stack branches.
@@ -378,7 +437,7 @@ pub struct AbsorbArgs {
     pub excludes: Vec<String>,
 
     /// Custom verification command overriding auto-detected language oracles.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "no_verify")]
     pub verify_cmd: Option<String>,
 
     /// Skip compiler-oracle verification of absorbed layers.
@@ -403,7 +462,7 @@ pub struct TuiArgs {
     #[command(flatten)]
     pub shared: SharedSliceArgs,
 
-    /// Emit mode used if you press Enter inside the TUI to apply the stack immediately.
+    /// Enter previews the selected mode, y confirms, q discards edits.
     #[arg(long, value_enum, default_value_t = EmitMode::GitStack)]
     pub emit: EmitMode,
 
@@ -418,6 +477,11 @@ pub struct TuiArgs {
 
 #[derive(Debug, Args)]
 pub struct ExplainArgs {
+    /// Explain recorded final boundaries without running compilers.
+    #[arg(long,conflicts_with_all=["range","staged","uncommitted"])]
+    pub from_plan: Option<PathBuf>,
+    #[arg(long, requires = "from_plan")]
+    pub slice: Option<usize>,
     #[command(flatten)]
     pub shared: SharedSliceArgs,
 
@@ -432,6 +496,9 @@ pub struct ExplainArgs {
 
 #[derive(Debug, Args)]
 pub struct CleanArgs {
+    /// Explicitly select an unmerged managed branch. Repeat as needed.
+    #[arg(long, conflicts_with = "merged")]
+    pub include_unmerged: Vec<String>,
     /// Branch prefix to clean (defaults to `.diffslice.toml` `branch_prefix` or `slice`).
     #[arg(long)]
     pub prefix: Option<String>,
@@ -473,4 +540,37 @@ pub struct InitSkillArgs {
     /// Print the generated `SKILL.md` to stdout without writing any files.
     #[arg(long)]
     pub print: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ReportFormat {
+    Markdown,
+    Html,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CacheMode {
+    On,
+    Off,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum OwnerPolicy {
+    Soft,
+    Strict,
+}
+#[derive(Debug, Subcommand)]
+pub enum StackCommand {
+    List,
+    Status {
+        #[arg(long)]
+        prefix: Option<String>,
+    },
+    History,
+    Adopt {
+        #[arg(long)]
+        prefix: String,
+        #[arg(required = true)]
+        layers: Vec<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
 }

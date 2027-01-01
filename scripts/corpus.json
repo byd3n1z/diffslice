@@ -1,0 +1,105 @@
+{
+  "diffslice": {
+    "repository": "byd3n1z/diffslice",
+    "tags": [
+      "v0.1.0",
+      "v0.2.0"
+    ],
+    "base": "b7bb48f792997f1ee7a145472dbe9f98e5de1a8c",
+    "head": "afb919f0122a7e22b18c79a1c54689b198b193a4",
+    "loc": 800,
+    "lock": "Cargo.lock",
+    "check": [
+      "cargo",
+      "check",
+      "--offline",
+      "--all-targets"
+    ],
+    "tool": [
+      "cargo",
+      "--version"
+    ],
+    "license": "MIT OR Apache-2.0"
+  },
+  "zod": {
+    "repository": "colinhacks/zod",
+    "tags": [
+      "v3.22.3",
+      "v3.22.4"
+    ],
+    "base": "1e61d76cdec05de9271fc0df58798ddf9ce94923",
+    "head": "e7a9b9b3033991be6b4225f1be21da39c250bbb0",
+    "loc": 100,
+    "lock": "package.json",
+    "check": [
+      "tsc",
+      "--noEmit",
+      "--pretty",
+      "false",
+      "-p",
+      "configs/tsconfig.cjs.json"
+    ],
+    "tool": [
+      "tsc",
+      "--version"
+    ],
+    "license": "MIT"
+  },
+  "fastapi": {
+    "repository": "fastapi/fastapi",
+    "tags": [
+      "0.111.0",
+      "0.111.1"
+    ],
+    "base": "1c3e6918750ccb3f20ea260e9a4238ce2c0e5f63",
+    "head": "b1993642461031bac9d21dd87e7faf59f19049f6",
+    "loc": 250,
+    "lock": "pyproject.toml",
+    "check": [
+      "python",
+      "-m",
+      "pytest",
+      "-q",
+      "tests/test_application.py",
+      "tests/test_annotated.py"
+    ],
+    "tool": [
+      "python",
+      "-m",
+      "pytest",
+      "--version"
+    ],
+    "license": "MIT"
+  },
+  "gh": {
+    "repository": "cli/cli",
+    "tags": [
+      "v2.57.0",
+      "v2.58.0"
+    ],
+    "base": "d108784d7f51381dfa81fe2b9af67ec7b443be92",
+    "head": "3f3acde3936455127a5d7a8ca04d0ce561e29811",
+    "loc": 300,
+    "lock": "go.sum",
+    "check": [
+      "go",
+      "test",
+      "-run=^$",
+      "./internal/config",
+      "./internal/gh",
+      "./internal/prompter",
+      "./pkg/cmd/attestation/trustedroot",
+      "./pkg/cmd/attestation/verification",
+      "./pkg/cmd/attestation/verify",
+      "./pkg/cmd/auth/login",
+      "./pkg/cmd/auth/setupgit",
+      "./pkg/cmd/extension",
+      "./pkg/cmd/repo/create"
+    ],
+    "tool": [
+      "go",
+      "version"
+    ],
+    "license": "MIT"
+  }
+}

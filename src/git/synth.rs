@@ -10,6 +10,12 @@ use crate::git::diff::{FileDiff, FileStatus, LineHunk, synthesize_partial_text};
 /// Exact file state for one path in a synthesized intermediate slice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileSnapshot {
+    /// Full files are already stored in the target tree. Reuse their object
+    /// identities directly instead of copying and re-hashing every prefix.
+    Existing {
+        mode: String,
+        blob_sha: String,
+    },
     Present {
         mode: String,
         bytes: Vec<u8>,
@@ -33,7 +39,7 @@ impl PrefixState {
     ///
     /// Uses deterministic `BTreeMap` ordering, strict two-pass merge (deletions first,
     /// creations/modifications second), `ImportLedger` minimal import splicing for split modified
-    /// files, progressive AST block synthesis for `--split-new-files`, and exact raw `new_bytes`
+    /// files, progressive AST block synthesis for `--split-new-files`, and exact target blob IDs
     /// whenever all units of a file are included (guaranteeing `tree(Slice_N) == tree(target)`).
     pub fn build(
         file_diffs: &[FileDiff],
@@ -43,7 +49,15 @@ impl PrefixState {
         included_unit_ids: &[usize],
     ) -> Self {
         let mut by_file: BTreeMap<usize, Vec<&ChangeUnit>> = BTreeMap::new();
+        let mut counts = vec![0usize; file_diffs.len()];
+        for unit in units {
+            counts[unit.file_idx] += 1;
+        }
+        let mut seen = vec![false; units.len()];
         for &uid in included_unit_ids {
+            if std::mem::replace(&mut seen[uid], true) {
+                continue;
+            }
             let unit = &units[uid];
             by_file.entry(unit.file_idx).or_default().push(unit);
         }
@@ -53,87 +67,40 @@ impl PrefixState {
 
         for (file_idx, selected_units) in by_file {
             let fd = &file_diffs[file_idx];
-            let total_units_for_file = units.iter().filter(|u| u.file_idx == file_idx).count();
-            let all_units_selected = selected_units.len() >= total_units_for_file;
+            // This is set equality: all selected indices are unique, and were
+            // assigned to the file directly from the canonical unit table.
+            let all_units_selected = selected_units.len() == counts[file_idx];
             let new_analysis = analyses.get(file_idx);
             let old_analysis = old_analyses.get(file_idx).and_then(|o| o.as_ref());
 
-            match &fd.status {
-                FileStatus::Deleted => {
-                    deletions.push(fd.path.clone());
-                }
-                FileStatus::Added => {
-                    if all_units_selected || fd.is_binary || fd.new_mode == "160000" {
-                        presents.push((fd.path.clone(), full_target_snapshot(fd)));
-                    } else {
-                        let bytes =
-                            synthesize_selected_added_blocks(fd, &selected_units, new_analysis);
-                        presents.push((
-                            fd.path.clone(),
-                            FileSnapshot::Present {
-                                mode: fd.new_mode.clone(),
-                                bytes,
-                            },
-                        ));
-                    }
-                }
-                FileStatus::Renamed { old_path } => {
-                    deletions.push(old_path.clone());
-                    let snap = if fd.new_mode == "160000" {
-                        FileSnapshot::Gitlink {
-                            commit_sha: fd.new_sha.clone(),
-                        }
-                    } else {
-                        let bytes = if all_units_selected || fd.is_binary {
-                            fd.new_bytes.clone().unwrap_or_default()
-                        } else {
-                            synthesize_selected_hunks(
-                                fd,
-                                &selected_units,
-                                old_analysis,
-                                new_analysis,
-                            )
-                        };
-                        FileSnapshot::Present {
-                            mode: fd.new_mode.clone(),
-                            bytes,
-                        }
-                    };
-                    presents.push((fd.path.clone(), snap));
-                }
-                FileStatus::Copied { .. } | FileStatus::TypeChanged => {
-                    presents.push((fd.path.clone(), full_target_snapshot(fd)));
-                }
-                FileStatus::Modified => {
-                    if fd.new_mode == "160000" {
-                        presents.push((
-                            fd.path.clone(),
-                            FileSnapshot::Gitlink {
-                                commit_sha: fd.new_sha.clone(),
-                            },
-                        ));
-                    } else {
-                        let bytes = if all_units_selected || fd.is_binary {
-                            fd.new_bytes.clone().unwrap_or_default()
-                        } else {
-                            synthesize_selected_hunks(
-                                fd,
-                                &selected_units,
-                                old_analysis,
-                                new_analysis,
-                            )
-                        };
-                        let mode = if all_units_selected {
-                            fd.new_mode.clone()
-                        } else {
-                            fd.old_mode.clone()
-                        };
-                        presents.push((fd.path.clone(), FileSnapshot::Present { mode, bytes }));
-                    }
-                }
+            if let FileStatus::Renamed { old_path } = &fd.status {
+                deletions.push(old_path.clone());
+            }
+            if matches!(fd.status, FileStatus::Deleted) {
+                deletions.push(fd.path.clone());
+            } else if all_units_selected
+                || fd.is_binary
+                || fd.new_mode == "160000"
+                || matches!(
+                    fd.status,
+                    FileStatus::Copied { .. } | FileStatus::TypeChanged
+                )
+            {
+                presents.push((fd.path.clone(), full_target_snapshot(fd)));
+            } else {
+                let bytes = if matches!(fd.status, FileStatus::Added) {
+                    synthesize_selected_added_blocks(fd, &selected_units, new_analysis)
+                } else {
+                    synthesize_selected_hunks(fd, &selected_units, old_analysis, new_analysis)
+                };
+                let mode = if matches!(fd.status, FileStatus::Modified) {
+                    fd.old_mode.clone()
+                } else {
+                    fd.new_mode.clone()
+                };
+                presents.push((fd.path.clone(), FileSnapshot::Present { mode, bytes }));
             }
         }
-
         let mut files = BTreeMap::new();
         for path in deletions {
             files.insert(path, FileSnapshot::Deleted);
@@ -152,9 +119,9 @@ fn full_target_snapshot(fd: &FileDiff) -> FileSnapshot {
             commit_sha: fd.new_sha.clone(),
         }
     } else {
-        FileSnapshot::Present {
+        FileSnapshot::Existing {
             mode: fd.new_mode.clone(),
-            bytes: fd.new_bytes.clone().unwrap_or_default(),
+            blob_sha: fd.new_sha.clone(),
         }
     }
 }
@@ -228,18 +195,25 @@ pub fn write_prefix_tree(repo: &GitRepo, base_tree: &str, state: &PrefixState) -
         let mut index_info = Vec::new();
         for (path, snapshot) in &state.files {
             if matches!(snapshot, FileSnapshot::Deleted) {
-                index_info.extend_from_slice(
-                    format!("0 0000000000000000000000000000000000000000\t{path}\0").as_bytes(),
-                );
+                index_info.extend_from_slice(format!("0 {}\t{path}\0", repo.null_oid()).as_bytes());
             }
         }
         for (path, snapshot) in &state.files {
             match snapshot {
+                FileSnapshot::Existing { mode, blob_sha } => {
+                    if !repo.is_oid(blob_sha) {
+                        return Err(DiffSliceError::Git("unexpected blob ID format".into()));
+                    }
+                    index_info.extend_from_slice(format!("{mode} {blob_sha}\t{path}\0").as_bytes());
+                }
                 FileSnapshot::Present { mode, bytes } => {
                     let blob_sha = repo.hash_object_blob(bytes)?;
                     index_info.extend_from_slice(format!("{mode} {blob_sha}\t{path}\0").as_bytes());
                 }
                 FileSnapshot::Gitlink { commit_sha } => {
+                    if !repo.is_oid(commit_sha) {
+                        return Err(DiffSliceError::Git("unexpected gitlink ID format".into()));
+                    }
                     index_info
                         .extend_from_slice(format!("160000 {commit_sha}\t{path}\0").as_bytes());
                 }

@@ -66,6 +66,13 @@ pub enum EdgeKind {
 }
 
 impl EdgeKind {
+    pub fn is_hard(self) -> bool {
+        !matches!(
+            self,
+            Self::ConfigFirst | Self::TestTarget | Self::ConftestFixture | Self::SchemaCodegen
+        )
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Import => "import",
@@ -118,6 +125,8 @@ impl ChangeUnit {
 /// Edge direction: `A -> B` means **`A` must land in the same or an earlier slice than `B`**
 /// (i.e., `B` depends on `A`).
 pub struct DependencyGraph {
+    pub codeowners: super::codeowners::CodeOwnersMap,
+    pub warnings: Vec<String>,
     pub units: Vec<ChangeUnit>,
     pub analyses: Vec<FileAnalysis>,
     pub old_analyses: Vec<Option<FileAnalysis>>,
@@ -134,69 +143,85 @@ impl DependencyGraph {
         range: &ResolvedRange,
         file_diffs: &[FileDiff],
         cfg: &RuntimeConfig,
-    ) -> Self {
-        let mut known_paths: HashSet<String> = HashSet::new();
-        let mut target_overlays: HashMap<String, Option<Vec<u8>>> = HashMap::new();
-        let mut base_overlays: HashMap<String, Option<Vec<u8>>> = HashMap::new();
-
-        for fd in file_diffs {
-            known_paths.insert(fd.path.clone());
-            match &fd.status {
-                FileStatus::Deleted => {
-                    target_overlays.insert(fd.path.clone(), None);
-                    if let Some(b) = &fd.old_bytes {
-                        base_overlays.insert(fd.path.clone(), Some(b.clone()));
-                    }
-                }
-                FileStatus::Renamed { old_path } => {
-                    known_paths.insert(old_path.clone());
-                    target_overlays.insert(old_path.clone(), None);
-                    if let Some(b) = &fd.new_bytes {
-                        target_overlays.insert(fd.path.clone(), Some(b.clone()));
-                    }
-                    if let Some(b) = &fd.old_bytes {
-                        base_overlays.insert(old_path.clone(), Some(b.clone()));
-                    }
-                    base_overlays.insert(fd.path.clone(), None);
-                }
-                FileStatus::Added => {
-                    if let Some(b) = &fd.new_bytes {
-                        target_overlays.insert(fd.path.clone(), Some(b.clone()));
-                    }
-                    base_overlays.insert(fd.path.clone(), None);
-                }
-                _ => {
-                    if let Some(b) = &fd.new_bytes {
-                        target_overlays.insert(fd.path.clone(), Some(b.clone()));
-                    }
-                    if let Some(b) = &fd.old_bytes {
-                        base_overlays.insert(fd.path.clone(), Some(b.clone()));
-                    }
+    ) -> crate::error::Result<Self> {
+        use super::tree_view::TreeView;
+        let target = TreeView::open(repo, &range.target_tree)?;
+        // A pure addition has no old imports or deleted paths to resolve.
+        // Trusted base ownership still needs the actual base manifests.
+        let base = if cfg.base_owners
+            || file_diffs
+                .iter()
+                .any(|fd| !matches!(fd.status, FileStatus::Added))
+        {
+            TreeView::open(repo, &range.base_tree)?
+        } else {
+            TreeView::empty()?
+        };
+        let owners_root = if cfg.base_owners {
+            base.root()
+        } else {
+            target.root()
+        };
+        let mut codeowners = super::codeowners::CodeOwnersMap::load(owners_root);
+        if !cfg.base_owners
+            && file_diffs
+                .iter()
+                .any(|fd| matches!(fd.status, FileStatus::Deleted))
+        {
+            let old = super::codeowners::CodeOwnersMap::load(base.root());
+            for fd in file_diffs
+                .iter()
+                .filter(|fd| matches!(fd.status, FileStatus::Deleted))
+            {
+                codeowners.deleted_path(&old, &fd.path);
+            }
+            for warning in old.warnings {
+                if !codeowners.warnings.contains(&warning) {
+                    codeowners.warnings.push(format!("base tree: {warning}"));
                 }
             }
         }
-
-        let workspace_map = WorkspaceMap::discover(&repo.root);
+        let mut warnings = codeowners.warnings.clone();
         let target_ts_resolver = TsResolver::new(
             repo,
             &range.target_tree,
-            target_overlays,
-            known_paths.clone(),
-            workspace_map.clone(),
+            HashMap::new(),
+            target.paths.clone(),
+            WorkspaceMap::discover(target.root()),
             cfg.link_paths.clone(),
         );
         let base_ts_resolver = TsResolver::new(
             repo,
             &range.base_tree,
-            base_overlays,
-            known_paths.clone(),
-            workspace_map,
+            HashMap::new(),
+            base.paths.clone(),
+            WorkspaceMap::discover(base.root()),
             cfg.link_paths.clone(),
         );
-        let py_resolver = PyResolver::new(&repo.root, known_paths.clone(), &cfg.python_roots);
-        let go_resolver = GoResolver::new(&repo.root, &known_paths);
-        let rust_resolver = RustResolver::new(&repo.root, known_paths.clone());
-
+        let python_paths = |tree: &TreeView| {
+            tree.paths
+                .iter()
+                .filter(|path| {
+                    path.ends_with(".py")
+                        || path.ends_with(".pyi")
+                        || path.ends_with("pyproject.toml")
+                })
+                .cloned()
+                .collect()
+        };
+        let rust_paths = |tree: &TreeView| {
+            tree.paths
+                .iter()
+                .filter(|path| path.ends_with(".rs"))
+                .cloned()
+                .collect()
+        };
+        let py_resolver = PyResolver::new(target.root(), python_paths(&target), &cfg.python_roots);
+        let go_resolver = GoResolver::new(target.root(), &target.paths);
+        let rust_resolver = RustResolver::new(target.root(), rust_paths(&target));
+        let base_py = PyResolver::new(base.root(), python_paths(&base), &cfg.python_roots);
+        let base_go = GoResolver::new(base.root(), &base.paths);
+        let base_rust = RustResolver::new(base.root(), rust_paths(&base));
         let mut analyses: Vec<FileAnalysis> = Vec::with_capacity(file_diffs.len());
         let mut old_analyses: Vec<Option<FileAnalysis>> = Vec::with_capacity(file_diffs.len());
         let mut detected_languages = BTreeSet::new();
@@ -214,6 +239,13 @@ impl DependencyGraph {
             } else {
                 None
             };
+            if let Some(reason) = analyses
+                .last()
+                .and_then(|a| a.fallback_reason)
+                .or_else(|| old_a.as_ref().and_then(|a| a.fallback_reason))
+            {
+                warnings.push(format!("{}: {reason}, kept as one unit", fd.path));
+            }
             old_analyses.push(old_a);
         }
 
@@ -223,12 +255,20 @@ impl DependencyGraph {
             .map(|(fd, a)| (fd.path.as_str(), a))
             .collect();
         let jvm_resolver = JvmResolver::build(&paths_and_analyses);
-        let dotnet_resolver = DotnetResolver::build(&repo.root, &paths_and_analyses);
-        let schema_resolver = SchemaResolver::build(known_paths.clone(), &paths_and_analyses);
+        let dotnet_resolver = DotnetResolver::build(target.root(), &paths_and_analyses);
+        let schema_resolver = SchemaResolver::build(
+            target
+                .paths
+                .iter()
+                .filter(|p| p.ends_with(".proto"))
+                .cloned()
+                .collect(),
+            &paths_and_analyses,
+        );
 
         // 1. Construct ChangeUnits (import-aware intra-file splitting + optional `--split-new-files`).
         let mut units = Vec::new();
-        let mut path_to_units: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut path_to_units: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut old_path_to_units: HashMap<String, Vec<usize>> = HashMap::new();
         let mut unit_referenced_idents: Vec<BTreeSet<String>> = Vec::new();
 
@@ -252,6 +292,7 @@ impl DependencyGraph {
             let mut file_unit_ids = Vec::new();
 
             if cfg.split_new_files
+                && analysis.fallback_reason.is_none()
                 && matches!(fd.status, FileStatus::Added)
                 && !fd.is_binary
                 && let Some(new_text) = fd.new_text()
@@ -301,7 +342,13 @@ impl DependencyGraph {
                 }
             }
 
-            let grouping = if matches!(fd.status, FileStatus::Modified) && !fd.is_binary {
+            let grouping = if matches!(fd.status, FileStatus::Modified)
+                && !fd.is_binary
+                && analysis.fallback_reason.is_none()
+                && old_analyses[file_idx]
+                    .as_ref()
+                    .is_none_or(|a| a.fallback_reason.is_none())
+            {
                 group_hunks_import_aware(lang, &fd.hunks, analysis, old_analyses[file_idx].as_ref())
             } else {
                 crate::analysis::ast::HunkGrouping {
@@ -390,13 +437,44 @@ impl DependencyGraph {
             if from != to && seen_edges.insert((from, to)) {
                 graph.add_edge(node_map[from], node_map[to], kind);
                 edge_reasons.insert((from, to), reason);
+            } else if from != to {
+                // A soft packing hint may coincide with a real dependency.
+                if kind.is_hard()
+                    && let Some(e) = graph.find_edge(node_map[from], node_map[to])
+                    && !graph[e].is_hard()
+                {
+                    graph[e] = kind;
+                }
+                if let Some(prior) = edge_reasons.get_mut(&(from, to))
+                    && !prior.split("; ").any(|existing| existing == reason)
+                {
+                    prior.push_str("; ");
+                    prior.push_str(&reason);
+                }
             }
         };
 
-        // Lazy cache for 1-hop unchanged barrel files (`index.ts`, `__init__.py`, `mod.rs`).
-        let mut barrel_cache: HashMap<String, Vec<String>> = HashMap::new();
+        let include_re = regex::Regex::new(r#"\binclude_(?:str|bytes)!\s*\(\s*"([^"]+)""#)
+            .expect("valid include regex");
+        // Lazy cache for unchanged barrel files (`index.ts`, `__init__.py`, `mod.rs`).
+        let mut barrel_cache: HashMap<(bool, String), Vec<String>> = HashMap::new();
+        let has_deleted = file_diffs
+            .iter()
+            .any(|fd| matches!(fd.status, FileStatus::Deleted));
+        let base_dotnet =
+            has_deleted.then(|| DotnetResolver::build(base.root(), &paths_and_analyses));
+        let base_schema = has_deleted.then(|| {
+            SchemaResolver::build(
+                base.paths
+                    .iter()
+                    .filter(|path| path.ends_with(".proto"))
+                    .cloned()
+                    .collect(),
+                &paths_and_analyses,
+            )
+        });
 
-        // 2a. Import, re-export, Rust `mod`, and 1-hop unchanged barrel bridge edges.
+        // 2a. Import, re-export, Rust `mod`, and unchanged barrel bridge edges.
         for (file_idx, fd) in file_diffs.iter().enumerate() {
             let Some(importer_units) = path_to_units.get(&fd.path) else {
                 continue;
@@ -404,10 +482,53 @@ impl DependencyGraph {
             let lang = Language::from_path(&fd.path);
             let analysis = &analyses[file_idx];
 
+            let deleted = matches!(fd.status, FileStatus::Deleted);
+            let (tree, ts, py, go, rust, dotnet, schema) = if deleted {
+                (
+                    &range.base_tree,
+                    &base_ts_resolver,
+                    &base_py,
+                    &base_go,
+                    &base_rust,
+                    base_dotnet.as_ref().unwrap_or(&dotnet_resolver),
+                    base_schema.as_ref().unwrap_or(&schema_resolver),
+                )
+            } else {
+                (
+                    &range.target_tree,
+                    &target_ts_resolver,
+                    &py_resolver,
+                    &go_resolver,
+                    &rust_resolver,
+                    &dotnet_resolver,
+                    &schema_resolver,
+                )
+            };
+
             // Rust `mod child;` declarations: `child.rs` MUST exist when `mod child;` is added!
             if lang == Language::Rust {
+                for cap in include_re.captures_iter(fd.new_text().unwrap_or("")) {
+                    let parent = Path::new(&fd.path).parent().unwrap_or(Path::new(""));
+                    let Some(path) = resolve_include_path(parent, &cap[1]) else {
+                        continue;
+                    };
+                    if let Some(ids) = path_to_units.get(&path) {
+                        for &input in ids {
+                            for &user in importer_units {
+                                if !units[input].is_delete {
+                                    add_edge(
+                                        input,
+                                        user,
+                                        EdgeKind::Import,
+                                        format!("Rust embeds file {path}"),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
                 for decl in &analysis.rust_mod_decls {
-                    if let Some(child_path) = rust_resolver.resolve_mod_decl(&fd.path, decl)
+                    if let Some(child_path) = rust.resolve_mod_decl(&fd.path, decl)
                         && let Some(child_units) = path_to_units.get(&child_path)
                     {
                         for &cu in child_units {
@@ -439,22 +560,30 @@ impl DependencyGraph {
             for imp in &analysis.imports {
                 let target_paths: Vec<String> = match lang {
                     Language::TypeScript | Language::JavaScript => {
-                        target_ts_resolver.resolve(&fd.path, &imp.specifier)
+                        ts.resolve(&fd.path, &imp.specifier)
                     }
-                    Language::Python => py_resolver.resolve(&fd.path, imp),
-                    Language::Go => go_resolver.resolve(&imp.specifier),
-                    Language::Rust => rust_resolver
+                    Language::Python => py.resolve(&fd.path, imp),
+                    Language::Go => go.resolve(&imp.specifier),
+                    Language::Rust => rust
                         .resolve_use(&fd.path, &imp.specifier)
                         .into_iter()
                         .collect(),
                     Language::Java | Language::Kotlin => {
                         jvm_resolver.resolve(&fd.path, &imp.specifier)
                     }
-                    Language::CSharp => dotnet_resolver.resolve_using(&fd.path, &imp.specifier),
-                    Language::Schema => schema_resolver
-                        .resolve_proto_import(&fd.path, &imp.specifier)
-                        .into_iter()
-                        .collect(),
+                    Language::CSharp => dotnet.resolve_using(&fd.path, &imp.specifier),
+                    Language::Schema => {
+                        let matches = schema.resolve_proto_import(&fd.path, &imp.specifier);
+                        if matches.len() > 1 {
+                            warnings.push(format!(
+                                "{}: ambiguous proto import {} ({}), retaining all candidates",
+                                fd.path,
+                                imp.specifier,
+                                matches.join(", ")
+                            ));
+                        }
+                        matches
+                    }
                     _ => Vec::new(),
                 };
 
@@ -482,19 +611,22 @@ impl DependencyGraph {
                                 }
                             }
                         }
-                    } else if is_barrel_filename(&target_path) {
-                        // 1-hop unchanged barrel bridge: read `target_path` from `target_tree`
+                    } else if is_barrel_filename(&target_path)
+                        || matches!(lang, Language::JavaScript | Language::TypeScript)
+                    {
+                        // Follow re-exports, including multi-hop barrels. Read `target_path` from `target_tree`
                         // once and bridge any modified re-exported target into this importer!
                         let bridged = barrel_cache
-                            .entry(target_path.clone())
+                            .entry((deleted, target_path.clone()))
                             .or_insert_with(|| {
                                 resolve_unchanged_barrel_targets(
                                     repo,
-                                    &range.target_tree,
+                                    tree,
                                     &target_path,
-                                    &target_ts_resolver,
-                                    &py_resolver,
-                                    &rust_resolver,
+                                    ts,
+                                    py,
+                                    rust,
+                                    &mut warnings,
                                 )
                             })
                             .clone();
@@ -523,7 +655,9 @@ impl DependencyGraph {
 
             // Cross-language schema codegen edges (`.proto`, `schema.prisma`, `.graphql` -> clients).
             if lang != Language::Schema {
-                for schema_path in schema_resolver.matching_schemas_for_code_file(analysis) {
+                for schema_path in
+                    schema.matching_schemas_for_code_file(&fd.path, analysis, &cfg.codegen)
+                {
                     if let Some(schema_units) = path_to_units.get(&schema_path) {
                         for &su in schema_units {
                             for &cu in importer_units {
@@ -579,7 +713,7 @@ impl DependencyGraph {
                 let mut cur_dir = Path::new(&fd.path).parent();
                 while let Some(d) = cur_dir {
                     let rel_dir = d.to_string_lossy().replace('\\', "/");
-                    let dep_dirs = dotnet_resolver.project_dependencies_for_dir(&rel_dir);
+                    let dep_dirs = dotnet.project_dependencies_for_dir(&rel_dir);
                     if !dep_dirs.is_empty() {
                         for dep_dir in dep_dirs {
                             for (cand_path, cand_units) in &path_to_units {
@@ -613,12 +747,34 @@ impl DependencyGraph {
             }
 
             // Old imports (deleted or renamed targets resolved against `base_tree`!).
-            if let Some(old_analysis) = &old_analyses[file_idx]
-                && !matches!(fd.status, FileStatus::Deleted)
-            {
+            if let Some(old_analysis) = &old_analyses[file_idx] {
+                let old_source = if let FileStatus::Renamed { old_path } = &fd.status {
+                    old_path
+                } else {
+                    &fd.path
+                };
                 if lang == Language::Rust {
+                    let parent = Path::new(old_source).parent().unwrap_or(Path::new(""));
+                    for cap in include_re.captures_iter(fd.old_text().unwrap_or("")) {
+                        if let Some(resource) = resolve_include_path(parent, &cap[1])
+                            && let Some(inputs) = path_to_units.get(&resource)
+                        {
+                            for &input in inputs.iter().filter(|&&id| units[id].is_delete) {
+                                for &user in importer_units {
+                                    add_edge(
+                                        user,
+                                        input,
+                                        EdgeKind::DeleteOrder,
+                                        format!(
+                                            "remove compile-time resource reference before deleting {resource}"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
                     for decl in &old_analysis.rust_mod_decls {
-                        if let Some(child_path) = rust_resolver.resolve_mod_decl(&fd.path, decl)
+                        if let Some(child_path) = base_rust.resolve_mod_decl(old_source, decl)
                             && let Some(del_units) = path_to_units.get(&child_path)
                         {
                             for &du in del_units {
@@ -643,12 +799,12 @@ impl DependencyGraph {
                 for imp in &old_analysis.imports {
                     let old_targets: Vec<String> = match lang {
                         Language::TypeScript | Language::JavaScript => {
-                            base_ts_resolver.resolve(&fd.path, &imp.specifier)
+                            base_ts_resolver.resolve(old_source, &imp.specifier)
                         }
-                        Language::Python => py_resolver.resolve(&fd.path, imp),
-                        Language::Go => go_resolver.resolve(&imp.specifier),
-                        Language::Rust => rust_resolver
-                            .resolve_use(&fd.path, &imp.specifier)
+                        Language::Python => base_py.resolve(old_source, imp),
+                        Language::Go => base_go.resolve(&imp.specifier),
+                        Language::Rust => base_rust
+                            .resolve_use(old_source, &imp.specifier)
                             .into_iter()
                             .collect(),
                         _ => Vec::new(),
@@ -919,8 +1075,18 @@ impl DependencyGraph {
             }
         }
 
+        for (tree, resolver) in [("base", &base_ts_resolver), ("target", &target_ts_resolver)] {
+            let external = resolver.external_paths();
+            if !external.is_empty() {
+                warnings.push(format!(
+                    "{tree} TypeScript resolver used external paths: {external:?}"
+                ));
+            }
+        }
         let edge_count = graph.edge_count();
-        Self {
+        Ok(Self {
+            warnings,
+            codeowners,
             units,
             analyses,
             old_analyses,
@@ -929,7 +1095,7 @@ impl DependencyGraph {
             edge_reasons,
             edge_count,
             detected_languages,
-        }
+        })
     }
 
     pub fn predecessors(&self, unit_id: usize) -> Vec<usize> {
@@ -972,6 +1138,59 @@ fn is_barrel_filename(path: &str) -> bool {
 }
 
 fn resolve_unchanged_barrel_targets(
+    repo: &GitRepo,
+    tree_sha: &str,
+    barrel_path: &str,
+    ts_resolver: &TsResolver,
+    py_resolver: &PyResolver,
+    rust_resolver: &RustResolver,
+    warnings: &mut Vec<String>,
+) -> Vec<String> {
+    let mut todo = vec![(barrel_path.to_string(), 0)];
+    let mut seen = BTreeSet::new();
+    let mut out = BTreeSet::new();
+    while let Some((path, depth)) = todo.pop() {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        if seen.len() > 128 || depth > 8 {
+            warnings.push(format!(
+                "barrel traversal limit at {barrel_path}; static analysis partial"
+            ));
+            break;
+        }
+        for child in direct_reexports(
+            repo,
+            tree_sha,
+            &path,
+            ts_resolver,
+            py_resolver,
+            rust_resolver,
+        ) {
+            if !seen.contains(&child) {
+                todo.push((child.clone(), depth + 1));
+            }
+            out.insert(child);
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn resolve_include_path(parent: &Path, raw: &str) -> Option<String> {
+    use std::path::Component;
+    let mut path = parent.to_path_buf();
+    for component in Path::new(raw).components() {
+        match component {
+            Component::Normal(part) => path.push(part),
+            Component::ParentDir if path.pop() => {}
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(super::ts_resolver::normalize_posix(&path))
+}
+
+fn direct_reexports(
     repo: &GitRepo,
     tree_sha: &str,
     barrel_path: &str,

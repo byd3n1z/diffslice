@@ -246,16 +246,16 @@ pub fn synthesize_partial_text(before: &str, after: &str, selected_hunks: &[Line
     out.into_bytes()
 }
 
-struct RawDiffEntry {
+pub(super) struct RawDiffEntry {
     old_mode: String,
     new_mode: String,
     old_sha: String,
     new_sha: String,
-    status: FileStatus,
-    path: String,
+    pub(super) status: FileStatus,
+    pub(super) path: String,
 }
 
-fn parse_raw_diff_tree_z(raw: &[u8]) -> Result<Vec<RawDiffEntry>> {
+pub(super) fn parse_raw_diff_tree_z(raw: &[u8]) -> Result<Vec<RawDiffEntry>> {
     let parts: Vec<&[u8]> = raw.split(|&b| b == 0).collect();
     let mut entries = Vec::new();
     let mut i = 0usize;

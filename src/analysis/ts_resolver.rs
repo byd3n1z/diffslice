@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -33,6 +33,7 @@ pub struct GitOverlayFs {
     link_paths: Vec<String>,
     /// Lazy cache backed by the repo's persistent `git cat-file --batch` session.
     git_cache: Arc<RwLock<HashMap<String, CachedGitEntry>>>,
+    external: Arc<RwLock<BTreeSet<String>>>,
 }
 
 impl GitOverlayFs {
@@ -63,11 +64,18 @@ impl GitOverlayFs {
             virtual_dirs,
             link_paths,
             git_cache: Arc::new(RwLock::new(HashMap::new())),
+            external: Default::default(),
         }
     }
 
     fn rel_posix(&self, path: &Path) -> Option<String> {
         let rel = path.strip_prefix(&self.repo_root).ok()?;
+        if rel
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        {
+            return None;
+        }
         Some(normalize_posix(rel))
     }
 
@@ -84,12 +92,17 @@ impl GitOverlayFs {
         })
     }
 
+    fn record_host_read(&self, path: &Path) {
+        if let Some(rel) = self.rel_posix(path)
+            && let Ok(mut sources) = self.external.write()
+        {
+            sources.insert(rel);
+        }
+    }
+
     fn lookup_git_tree(&self, rel: &str) -> CachedGitEntry {
         if rel.is_empty() {
             return CachedGitEntry::Dir;
-        }
-        if self.allow_host_disk_fallback(rel) {
-            return CachedGitEntry::Missing;
         }
         if let Ok(guard) = self.git_cache.read()
             && let Some(cached) = guard.get(rel)
@@ -121,6 +134,7 @@ impl FileSystem for GitOverlayFs {
             virtual_dirs: HashSet::new(),
             link_paths: Vec::new(),
             git_cache: Arc::new(RwLock::new(HashMap::new())),
+            external: Default::default(),
         }
     }
 
@@ -145,8 +159,10 @@ impl FileSystem for GitOverlayFs {
                     }
                 }
             }
+        } else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "outside Git tree"));
         }
-        std::fs::read(path)
+        std::fs::read(path).inspect(|_| self.record_host_read(path))
     }
 
     fn read_to_string(&self, path: &Path) -> io::Result<String> {
@@ -181,8 +197,12 @@ impl FileSystem for GitOverlayFs {
                     }
                 }
             }
+        } else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "outside Git tree"));
         }
-        std::fs::metadata(path).map(FileMetadata::from)
+        std::fs::metadata(path)
+            .inspect(|_| self.record_host_read(path))
+            .map(FileMetadata::from)
     }
 
     fn symlink_metadata(&self, path: &Path) -> io::Result<FileMetadata> {
@@ -211,21 +231,39 @@ impl FileSystem for GitOverlayFs {
                     }
                 }
             }
+        } else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "outside Git tree"));
         }
-        std::fs::symlink_metadata(path).map(FileMetadata::from)
+        std::fs::symlink_metadata(path)
+            .inspect(|_| self.record_host_read(path))
+            .map(FileMetadata::from)
     }
 
     fn read_link(&self, path: &Path) -> Result<PathBuf, ResolveError> {
-        std::fs::read_link(path).map_err(ResolveError::from)
+        if self
+            .rel_posix(path)
+            .is_some_and(|rel| self.allow_host_disk_fallback(&rel))
+        {
+            return std::fs::read_link(path)
+                .inspect(|_| self.record_host_read(path))
+                .map_err(ResolveError::from);
+        }
+        Err(ResolveError::from(io::Error::new(
+            io::ErrorKind::NotFound,
+            "not an external dependency",
+        )))
     }
 
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
-        if let Some(rel) = self.rel_posix(path)
-            && (self.overlays.contains_key(&rel) || self.virtual_dirs.contains(&rel))
+        let rel = self
+            .rel_posix(path)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "outside Git tree"))?;
+        if self.allow_host_disk_fallback(&rel)
+            && matches!(self.lookup_git_tree(&rel), CachedGitEntry::Missing)
         {
-            return Ok(path.to_path_buf());
+            return std::fs::canonicalize(path).inspect(|_| self.record_host_read(path));
         }
-        std::fs::canonicalize(path).or_else(|_| Ok(path.to_path_buf()))
+        Ok(path.to_path_buf())
     }
 }
 
@@ -236,6 +274,7 @@ pub struct TsResolver {
     resolver: ResolverGeneric<GitOverlayFs>,
     known_paths: HashSet<String>,
     workspace_map: WorkspaceMap,
+    external: Arc<RwLock<BTreeSet<String>>>,
 }
 
 impl TsResolver {
@@ -289,10 +328,18 @@ impl TsResolver {
         let fs = GitOverlayFs::from_tree(repo, tree_sha, overlays, link_paths);
         Self {
             repo_root: repo.root.clone(),
+            external: fs.external.clone(),
             resolver: ResolverGeneric::new_with_file_system(fs, options),
             known_paths,
             workspace_map,
         }
+    }
+
+    pub fn external_paths(&self) -> BTreeSet<String> {
+        self.external
+            .read()
+            .map(|sources| sources.clone())
+            .unwrap_or_default()
     }
 
     /// Resolve an import specifier from `from_rel_path` to one or more repo-relative POSIX paths

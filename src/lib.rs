@@ -2,12 +2,15 @@ pub mod analysis;
 pub mod cli;
 pub mod config;
 pub mod emit;
+pub mod engine;
 pub mod error;
 pub mod explain;
 pub mod git;
+pub mod insights;
 pub mod mcp;
 pub mod oracle;
 pub mod output;
 pub mod planner;
+pub mod stack;
 #[cfg(feature = "tui")]
 pub mod tui;

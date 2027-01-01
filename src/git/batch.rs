@@ -117,51 +117,14 @@ impl Drop for CatFileChild {
     }
 }
 
-/// Content fingerprint used to deduplicate identical blobs written across slice trees.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct BlobKey {
-    len: usize,
-    fnv1a: u64,
-    djb2: u64,
-    head: u64,
-    tail: u64,
-}
-
-impl BlobKey {
-    pub fn from_bytes(bytes: &[u8]) -> Self {
-        let mut fnv: u64 = 0xcbf29ce484222325;
-        let mut djb: u64 = 5381;
-        for &b in bytes {
-            fnv ^= u64::from(b);
-            fnv = fnv.wrapping_mul(0x100000001b3);
-            djb = djb.wrapping_mul(33).wrapping_add(u64::from(b));
-        }
-        let mut head = 0u64;
-        for &b in bytes.iter().take(8) {
-            head = (head << 8) | u64::from(b);
-        }
-        let mut tail = 0u64;
-        for &b in bytes.iter().rev().take(8) {
-            tail = (tail << 8) | u64::from(b);
-        }
-        Self {
-            len: bytes.len(),
-            fnv1a: fnv,
-            djb2: djb,
-            head,
-            tail,
-        }
-    }
-}
-
 /// Shared persistent Git plumbing session holding:
 /// 1. A lazy, long-lived `git cat-file --batch` pipe (reads hundreds of blobs in milliseconds).
-/// 2. A content-addressed blob SHA cache preventing redundant `git hash-object -w` spawns across
-///    slices (especially for unchanged/full-target blobs already in Git's ODB).
+/// 2. An exact byte cache for partial files synthesized across multiple slices.
+///    Full files reuse their original Git IDs without entering the cache.
 pub struct GitBatchSession {
     repo_root: PathBuf,
     cat_file: Mutex<Option<CatFileChild>>,
-    known_blobs: Mutex<HashMap<BlobKey, String>>,
+    known_blobs: Mutex<HashMap<Vec<u8>, String>>,
 }
 
 impl std::fmt::Debug for GitBatchSession {
@@ -211,14 +174,14 @@ impl GitBatchSession {
         }
     }
 
-    /// Record an already-persisted blob SHA (e.g. `fd.old_sha` / `fd.new_sha` from `diff-tree`)
-    /// so `write_prefix_tree` reuses it directly with 0 `git hash-object` calls!
+    /// Record a successful hash-object write. The lookup compares every byte.
     pub fn remember_blob_sha(&self, bytes: &[u8], sha: &str) {
-        if sha.len() == 40
+        if matches!(sha.len(), 40 | 64)
+            && sha.bytes().all(|c| c.is_ascii_hexdigit())
             && !sha.bytes().all(|b| b == b'0')
             && let Ok(mut map) = self.known_blobs.lock()
         {
-            map.insert(BlobKey::from_bytes(bytes), sha.to_string());
+            map.insert(bytes.to_vec(), sha.to_string());
         }
     }
 
@@ -226,6 +189,6 @@ impl GitBatchSession {
         self.known_blobs
             .lock()
             .ok()
-            .and_then(|map| map.get(&BlobKey::from_bytes(bytes)).cloned())
+            .and_then(|map| map.get(bytes).cloned())
     }
 }

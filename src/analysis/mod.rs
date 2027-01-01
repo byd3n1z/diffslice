@@ -7,5 +7,6 @@ pub mod imports;
 pub mod lexer;
 pub mod py_resolver;
 pub mod rust_resolver;
+pub mod tree_view;
 pub mod ts_resolver;
 pub mod workspace;

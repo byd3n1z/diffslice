@@ -10,7 +10,7 @@ use crate::oracle::python::parse_python_diagnostics;
 use crate::oracle::typescript::parse_tsc_diagnostics;
 use crate::oracle::{
     Diagnostic, Oracle, OracleContext, OracleOutcome, OracleScope, Severity, normalize_diag_path,
-    run_command_with_timeout, snippet, strip_ansi,
+    run_command_with_timeout, strip_ansi,
 };
 
 /// Universal `--verify-cmd` / `[[oracles]]` oracle that runs any compiler/build/check command
@@ -45,7 +45,17 @@ impl CustomOracle {
 
 impl Oracle for CustomOracle {
     fn name(&self) -> String {
-        format!("{}: `{}`", self.label, self.command)
+        self.label
+            .chars()
+            .take(80)
+            .map(|c| {
+                if c.is_alphanumeric() || "-_. ()".contains(c) {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
     }
 
     fn scope(&self) -> Option<&OracleScope> {
@@ -58,6 +68,14 @@ impl Oracle for CustomOracle {
             Some(rel) => ctx.worktree_root.join(rel),
             None => ctx.worktree_root.to_path_buf(),
         };
+        if !run_dir
+            .canonicalize()?
+            .starts_with(ctx.worktree_root.canonicalize()?)
+        {
+            return Err(crate::error::DiffSliceError::Config(
+                "oracle cwd must be in the scratch worktree".into(),
+            ));
+        }
         cmd.current_dir(&run_dir)
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .env("PYTHONPYCACHEPREFIX", ctx.pycache_dir);
@@ -99,18 +117,22 @@ impl Oracle for CustomOracle {
             run_command_with_timeout(cmd, ctx.timeout_secs, &oracle_name)?;
         let combined = strip_ansi(&format!("{stdout}\n{stderr}"));
 
-        let diagnostics = if exit_code == 0 {
+        let mut diagnostics = if exit_code == 0 {
             Vec::new()
         } else {
             parse_multi_format_diagnostics(&combined, ctx.worktree_root, self.cwd_rel.as_deref())
         };
 
+        for d in &mut diagnostics {
+            // Raw tool output can contain the full command or environment.
+            d.raw_line = format!("{} reported a diagnostic", oracle_name);
+        }
         Ok(OracleOutcome {
             oracle_name,
             exit_code,
             diagnostics,
             duration_ms,
-            raw_output_snippet: snippet(&combined, 12),
+            raw_output_snippet: format!("custom check exited with status {exit_code}"),
         })
     }
 }
@@ -123,7 +145,7 @@ pub fn parse_multi_format_diagnostics(
     cwd_rel: Option<&str>,
 ) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
-    let mut seen_sigs = std::collections::HashSet::new();
+    let mut parsed = std::collections::HashSet::new();
 
     let mut push_diag = |mut d: Diagnostic| {
         if let Some(prefix) = cwd_rel
@@ -132,29 +154,27 @@ pub fn parse_multi_format_diagnostics(
             && !Path::new(f).is_absolute()
         {
             *f = format!("{}/{}", prefix.trim_end_matches('/'), f);
-            d.signature = format!(
-                "{}|{}|{}",
-                f,
-                d.code.as_deref().unwrap_or("custom"),
-                d.raw_line
-            );
+            d.signature = format!("{prefix}/{}", d.signature);
         }
-        if seen_sigs.insert(d.signature.clone()) {
-            diags.push(d);
-        }
+        diags.push(d);
     };
 
-    for d in parse_tsc_diagnostics(output, worktree_root) {
-        push_diag(d);
-    }
-    for d in parse_python_diagnostics(output, worktree_root) {
-        push_diag(d);
-    }
-    for d in parse_cargo_diagnostics(output, worktree_root) {
-        push_diag(d);
-    }
-    for d in parse_generic_diagnostics(output, worktree_root) {
-        push_diag(d);
+    // Deduplicate across parsers only. Distinct occurrences within a parser
+    // are separate errors even when the normalized signatures are identical.
+    for group in [
+        parse_tsc_diagnostics(output, worktree_root),
+        parse_python_diagnostics(output, worktree_root),
+        parse_cargo_diagnostics(output, worktree_root),
+        parse_generic_diagnostics(output, worktree_root),
+    ] {
+        let mut this_parser = Vec::new();
+        for d in group {
+            if !parsed.contains(&d.raw_line) {
+                this_parser.push(d.raw_line.clone());
+                push_diag(d);
+            }
+        }
+        parsed.extend(this_parser);
     }
 
     diags
@@ -278,6 +298,16 @@ fn build_shell_command(command: &str) -> Command {
 mod tests {
     use super::*;
 
+    #[test]
+    fn repeated_identical_errors_are_not_collapsed() {
+        let d = parse_multi_format_diagnostics(
+            "a.go:1: undefined: Foo\na.go:9: undefined: Foo\n",
+            Path::new("/repo"),
+            None,
+        );
+        assert_eq!(d.len(), 2);
+        assert_eq!(d[0].signature, d[1].signature);
+    }
     #[test]
     fn parses_cargo_and_go_and_turbo_tsc_in_custom_oracle() {
         let sample = "\

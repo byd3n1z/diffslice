@@ -4,23 +4,22 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 
 use crate::analysis::graph::DependencyGraph;
-use crate::config::RepoConfig;
+use crate::config::{RepoConfig, RuntimeConfig, Strategy};
 use crate::emit::commits::emit_commits;
 use crate::emit::git_stack::emit_git_stack;
 use crate::emit::restack::{RestackOptions, run_restack};
-use crate::emit::{EmitMode, EmitOptions, run_undo};
+use crate::emit::{EmitMode, EmitOptions, run_undo_preview};
 use crate::error::{DiffSliceError, Result};
 use crate::explain::{
-    ExplainFormat, build_explain_report, render_explain_dot, render_explain_mermaid,
-    render_explain_text,
+    build_explain_report, render_explain_dot, render_explain_mermaid, render_explain_text,
 };
 use crate::git::diff::extract_file_diffs;
 use crate::git::{GitRepo, RangeOptions};
-use crate::oracle::select_oracles;
+
 use crate::output::PlanOutput;
 use crate::planner::absorb::{AbsorbOptions, run_absorb};
-use crate::planner::converge::{ConvergeRequest, converge_and_verify};
-use crate::planner::partition::initial_partition;
+
+use crate::planner::partition::initial_partition_with_owners;
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -37,6 +36,7 @@ pub fn run_mcp_stdio_server() -> Result<()> {
 
 /// Testable protocol loop accepting arbitrary `BufRead` / `Write` streams.
 pub fn run_mcp_loop<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Result<()> {
+    let mut session = Session::default();
     let mut line = String::new();
     loop {
         line.clear();
@@ -62,7 +62,7 @@ pub fn run_mcp_loop<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Res
             }
         };
 
-        if let Some(resp) = handle_jsonrpc_message(&req) {
+        if let Some(resp) = respond(&mut session, &req) {
             writeln!(writer, "{resp}")?;
             writer.flush()?;
         }
@@ -71,6 +71,9 @@ pub fn run_mcp_loop<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Res
 }
 
 pub fn handle_jsonrpc_message(req: &Value) -> Option<Value> {
+    respond(&mut Session::default(), req)
+}
+fn respond(session: &mut Session, req: &Value) -> Option<Value> {
     // Notifications (no `id`) must not receive a JSON-RPC response.
     let id = req.get("id").cloned()?;
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
@@ -105,7 +108,7 @@ pub fn handle_jsonrpc_message(req: &Value) -> Option<Value> {
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let result = match dispatch_tool(name, &args) {
+            let result = match dispatch_tool(session, name, &args) {
                 Ok(text) => json!({
                     "content": [{ "type": "text", "text": text }],
                     "isError": false
@@ -136,109 +139,320 @@ pub fn handle_jsonrpc_message(req: &Value) -> Option<Value> {
     }
 }
 
-pub fn tool_definitions() -> Value {
-    json!([
-        {
-            "name": "diffslice_plan",
-            "description": "Read-only: analyze a Git commit range, staged index, or uncommitted working tree, verify every slice against compiler oracles, and return the lossless stacked PR plan as JSON.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "repo": { "type": "string", "description": "Path inside target Git repository (defaults to cwd)." },
-                    "range": { "type": "string", "description": "Git range (e.g. main..HEAD)." },
-                    "uncommitted": { "type": "boolean" },
-                    "staged": { "type": "boolean" },
-                    "no_untracked": { "type": "boolean" },
-                    "max_loc": { "type": "integer" },
-                    "max_slices": { "type": "integer" },
-                    "verify_cmd": { "type": "string" },
-                    "no_verify": { "type": "boolean" },
-                    "split_new_files": { "type": "boolean" }
-                }
-            }
-        },
-        {
-            "name": "diffslice_explain",
-            "description": "Read-only: inspect why files/units were grouped or ordered together, detect Tarjan SCC dependency cycles, and export text, Mermaid, DOT, or JSON graphs.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "repo": { "type": "string" },
-                    "range": { "type": "string" },
-                    "uncommitted": { "type": "boolean" },
-                    "staged": { "type": "boolean" },
-                    "path": { "type": "string", "description": "Filter explanation to matching file path." },
-                    "format": { "type": "string", "enum": ["json", "text", "mermaid", "dot"] }
-                }
-            }
-        },
-        {
-            "name": "diffslice_apply",
-            "description": "Materialize a verified, lossless PR stack into local Git branches or atomic commits. Requires confirm=true when dry_run is false (safety gate).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "repo": { "type": "string" },
-                    "range": { "type": "string" },
-                    "uncommitted": { "type": "boolean" },
-                    "staged": { "type": "boolean" },
-                    "emit": { "type": "string", "enum": ["git-stack", "commits"] },
-                    "prefix": { "type": "string" },
-                    "branch": { "type": "string" },
-                    "max_loc": { "type": "integer" },
-                    "verify_cmd": { "type": "string" },
-                    "no_verify": { "type": "boolean" },
-                    "dry_run": { "type": "boolean" },
-                    "force": { "type": "boolean" },
-                    "confirm": { "type": "boolean", "description": "Must be true to write local Git refs (prevents accidental branch mutation)." }
-                }
-            }
-        },
-        {
-            "name": "diffslice_restack",
-            "description": "Rebase an active diffslice branch stack onto an updated base or amended lower slice, verifying every rebased layer with compiler oracles.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "repo": { "type": "string" },
-                    "prefix": { "type": "string" },
-                    "onto": { "type": "string" },
-                    "no_verify": { "type": "boolean" },
-                    "dry_run": { "type": "boolean" },
-                    "confirm": { "type": "boolean" }
-                }
-            }
-        },
-        {
-            "name": "diffslice_absorb",
-            "description": "Route uncommitted or staged review fixes into the exact earliest active stack layer that owns each file/symbol, rebasing and verifying upper layers.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "repo": { "type": "string" },
-                    "prefix": { "type": "string" },
-                    "staged": { "type": "boolean" },
-                    "no_verify": { "type": "boolean" },
-                    "dry_run": { "type": "boolean" },
-                    "confirm": { "type": "boolean" }
-                }
-            }
-        },
-        {
-            "name": "diffslice_undo",
-            "description": "Atomically undo the last diffslice apply/restack/absorb ref transaction recorded in .git/diffslice/last-apply.json.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "repo": { "type": "string" },
-                    "force": { "type": "boolean" },
-                    "confirm": { "type": "boolean" }
-                }
-            }
+/// Keep exactly one pending preview, scoped to this connection. Never persist approvals.
+#[derive(Default)]
+struct Session {
+    pending: Option<Preview>,
+    sequence: u64,
+    ids: std::hash::RandomState,
+}
+
+struct Preview {
+    id: String,
+    at: std::time::Instant,
+    inputs: Inputs,
+    result: Value,
+}
+
+#[derive(PartialEq)]
+struct Inputs {
+    name: String,
+    args: Value,
+    root: PathBuf,
+    head: String,
+    branch: Vec<u8>,
+    refs: Vec<u8>,
+    index: Vec<u8>,
+    config: Option<Vec<u8>>,
+    git_policy: Vec<u8>,
+    tracked_worktree: Option<String>,
+}
+
+fn invalid(message: impl Into<String>) -> DiffSliceError {
+    DiffSliceError::Config(message.into())
+}
+
+const TTL: std::time::Duration = std::time::Duration::from_secs(120);
+
+impl Inputs {
+    fn capture(repo: &GitRepo, name: &str, args: &Value) -> Result<Self> {
+        let mut args = args.clone();
+        for k in ["dry_run", "preview_id", "confirm"] {
+            args.as_object_mut().unwrap().remove(k);
         }
+        let config = match std::fs::read(repo.root.join(".diffslice.toml")) {
+            Ok(v) => Some(v),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        // In addition to exact plan trees, detect staged changes even when HEAD is unchanged.
+        let head = repo.rev_parse("HEAD")?;
+        // Signing and author identity can change the proposed commits independently
+        // of .diffslice.toml. Keep only the relevant settings, never credentials.
+        let policy = repo.git_readonly(&[
+            "config", "--null", "--get-regexp",
+            r"^(user\.(name|email|signingkey)|commit\.gpgsign|gpg\..*|core\.(hookspath|attributesfile|autocrlf|filemode))$",
+        ])?;
+        if !policy.status.success() && policy.status.code() != Some(1) {
+            return Err(invalid("Cannot inspect Git identity and signing policy."));
+        }
+        let tracked_worktree = if args["uncommitted"] == true
+            || (name == "diffslice_absorb" && args["staged"] != true)
+        {
+            let tree = repo.rev_parse("HEAD^{tree}")?;
+            Some(
+                repo.snapshot_working_tree(&tree, args["no_untracked"] == true, &[])?
+                    .0,
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            root: repo.root.canonicalize()?,
+            name: name.to_string(),
+            args,
+            head,
+            tracked_worktree,
+            config,
+            git_policy: policy.stdout,
+            branch: repo.git_readonly_bytes(&["rev-parse", "--abbrev-ref", "HEAD"])?,
+            refs: repo
+                .git_readonly_bytes(&["for-each-ref", "--format=%(refname) %(objectname)"])?,
+            index: repo.git_readonly_bytes(&["ls-files", "--stage", "-z"])?,
+        })
+    }
+}
+
+impl Session {
+    fn consume(&mut self, id: &Value) -> Result<Preview> {
+        self.pending
+            .take()
+            .filter(|p| id.as_str() == Some(&p.id) && p.at.elapsed() < TTL)
+            .ok_or_else(|| invalid("Missing, expired or already consumed preview_id. Preview again with dry_run: true."))
+    }
+
+    fn save(&mut self, inputs: Inputs, result: Value) -> Value {
+        use std::hash::BuildHasher;
+        self.sequence += 1;
+        let id = format!(
+            "pv-{:016x}-{}",
+            self.ids.hash_one(self.sequence),
+            self.sequence
+        );
+        let mut visible = result.clone();
+        visible["preview_id"] = json!(id);
+        visible["expires_in_sec"] = json!(TTL.as_secs());
+        self.pending = Some(Preview {
+            id,
+            at: std::time::Instant::now(),
+            inputs,
+            result: decision(&result),
+        });
+        visible
+    }
+}
+
+// Compare the reviewed actions and trees; real commit IDs and timings can vary between calls.
+fn decision(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(decision).collect()),
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .filter(|(k, _)| !matches!(k.as_str(), "duration_ms" | "elapsed_ms" | "new_commit"))
+                .map(|(k, v)| (k.clone(), decision(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn definition(name: &str, description: &str, fields: &str) -> Value {
+    let mut props = json!({"repo":{"type":"string"}});
+    for key in fields.split_ascii_whitespace() {
+        props[key] = match key {
+            "dry_run" | "confirm" | "force" | "staged" | "uncommitted" | "no_untracked"
+            | "split_new_files" | "respect_codeowners" | "base_owners" | "colocate_tests" => {
+                json!({"type":"boolean"})
+            }
+            "no_verify" => {
+                json!({"type":"boolean","default":true,"description":"Static by default. Set false only for a trusted repo configured by the server operator."})
+            }
+            "exclude" | "layers" | "assign" => json!({"type":"array","items":{"type":"string"}}),
+            "max_loc" | "max_slices" | "jobs" => json!({"type":"integer","minimum":1}),
+            "emit" => json!({"type":"string","enum":["git-stack","commits"]}),
+            "format" => json!({"type":"string","enum":["json","text","dot","mermaid"]}),
+            "strategy" => json!({"type":"string","enum":["balanced","review","compact"]}),
+            "owner_policy" => json!({"type":"string","enum":["soft","strict"]}),
+            _ => json!({"type":"string"}),
+        };
+    }
+    let mut description = description.to_string();
+    if !props["confirm"].is_null() {
+        description.push_str(" First use dry_run:true. After approval send identical inputs with dry_run:false, confirm:true and the single-use preview_id within 120s.");
+        if !props["no_verify"].is_null() {
+            description.push_str(" Explicit no_verify:true is required for static writes.");
+        }
+    }
+    json!({"name":name,"description":description,"inputSchema":{"type":"object","additionalProperties":false,"properties":props}})
+}
+
+pub fn tool_definitions() -> Value {
+    let plan = "range uncommitted staged no_untracked exclude max_loc max_slices split_new_files respect_codeowners base_owners colocate_tests strategy owner_policy";
+    let write = "dry_run confirm preview_id";
+    Value::Array(vec![
+        definition(
+            "diffslice_plan",
+            "Analyze a Git range, index or working tree and report slice integrity and verification.",
+            &format!("{plan} no_verify jobs"),
+        ),
+        definition(
+            "diffslice_explain",
+            "Explain the static dependency graph, ordering and groups.",
+            &format!("{plan} path format"),
+        ),
+        definition(
+            "diffslice_apply",
+            "Create local branches or commits.",
+            &format!("{plan} no_verify jobs emit prefix branch force {write}"),
+        ),
+        definition(
+            "diffslice_absorb",
+            "Route review changes into the owning layers.",
+            &format!("prefix layers staged no_untracked exclude assign no_verify {write}"),
+        ),
+        definition(
+            "diffslice_restack",
+            "Replay local stack layers.",
+            &format!("prefix layers onto no_verify {write}"),
+        ),
+        definition(
+            "diffslice_undo",
+            "Undo the latest local stack operation.",
+            &format!("force {write}"),
+        ),
     ])
 }
 
+// Validate against the same narrow schema advertised by tools/list.
+fn validate_arguments(name: &str, args: &Value) -> Result<()> {
+    let defs = tool_definitions();
+    let def = defs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == name)
+        .ok_or_else(|| invalid("unknown MCP tool"))?;
+    let props = &def["inputSchema"]["properties"];
+    for (k, v) in args
+        .as_object()
+        .ok_or_else(|| invalid("expected a JSON object"))?
+    {
+        let field = &props[k];
+        let valid = match field["type"].as_str() {
+            Some("string") => v.as_str().is_some_and(|s| {
+                !s.trim().is_empty()
+                    && !s.contains('\0')
+                    && field["enum"].as_array().is_none_or(|a| a.contains(v))
+            }),
+            Some("boolean") => v.is_boolean(),
+            Some("integer") => v
+                .as_u64()
+                .is_some_and(|u| u > 0 && usize::try_from(u).is_ok()),
+            Some("array") => v.as_array().is_some_and(|a| {
+                a.iter().all(|v| {
+                    v.as_str()
+                        .is_some_and(|s| !s.trim().is_empty() && !s.contains('\0'))
+                })
+            }),
+            _ => false,
+        };
+        if !valid {
+            return Err(invalid(format!("invalid or unsupported argument: {k}")));
+        }
+    }
+    if args["staged"] == true && args["uncommitted"] == true {
+        return Err(invalid("cannot combine staged and uncommitted"));
+    }
+    if args["respect_codeowners"] == false && !args["owner_policy"].is_null() {
+        return Err(invalid("owner_policy requires CODEOWNERS processing"));
+    }
+    if args["no_untracked"] == true
+        && args["uncommitted"] != true
+        && (name != "diffslice_absorb" || args["staged"] == true)
+    {
+        return Err(invalid("no_untracked requires working-tree mode"));
+    }
+    if !args["branch"].is_null() && args["emit"] != "commits" {
+        return Err(invalid("branch requires emit=commits"));
+    }
+    if args["dry_run"] == true && (args["confirm"] == true || !args["preview_id"].is_null()) {
+        return Err(invalid("preview does not accept confirmation"));
+    }
+    Ok(())
+}
+
+fn array(args: &Value, key: &str) -> Vec<String> {
+    args[key]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn configure(repo: &GitRepo, args: &Value) -> Result<RuntimeConfig> {
+    let mut cfg = RepoConfig::load_from_repo(&repo.root)?.into_runtime();
+    cfg.no_verify = args["no_verify"] != false;
+    let trusted = std::env::var_os("DIFFSLICE_MCP_TRUSTED_REPO")
+        .and_then(|s| PathBuf::from(s).canonicalize().ok())
+        .is_some_and(|p| repo.root.canonicalize().is_ok_and(|r| p == r));
+    if !cfg.no_verify && !trusted {
+        return Err(invalid(
+            "verification requires DIFFSLICE_MCP_TRUSTED_REPO set to the exact repository root by the server operator",
+        ));
+    }
+    if !trusted {
+        cfg.link_paths.clear();
+    }
+    if let Some(v) = args["max_loc"].as_u64() {
+        cfg.max_loc = v as usize
+    }
+    if let Some(v) = args["max_slices"].as_u64() {
+        cfg.max_slices = v as usize
+    }
+    if let Some(v) = args["jobs"].as_u64() {
+        cfg.jobs = v as usize
+    }
+    if let Some(v) = args["respect_codeowners"].as_bool() {
+        cfg.respect_codeowners = v;
+        if !v {
+            cfg.strict_owners = false;
+        }
+    }
+    if let Some(v) = args["split_new_files"].as_bool() {
+        cfg.split_new_files = v
+    }
+    if let Some(v) = args["colocate_tests"].as_bool() {
+        cfg.colocate_tests = v
+    }
+    if let Some(v) = args["owner_policy"].as_str() {
+        cfg.strict_owners = v == "strict";
+        cfg.respect_codeowners = true;
+    }
+    if let Some(v) = args["base_owners"].as_bool() {
+        cfg.base_owners = v;
+    }
+    if let Some(v) = args["strategy"].as_str() {
+        cfg.strategy = match v {
+            "review" => Strategy::Review,
+            "compact" => Strategy::Compact,
+            _ => Strategy::Balanced,
+        };
+    }
+    Ok(cfg)
+}
 fn open_repo(args: &Value) -> Result<GitRepo> {
     let dir = match args.get("repo").and_then(Value::as_str) {
         Some(p) if !p.trim().is_empty() => PathBuf::from(p),
@@ -247,281 +461,203 @@ fn open_repo(args: &Value) -> Result<GitRepo> {
     GitRepo::discover(&dir)
 }
 
-fn require_confirm(tool: &str, args: &Value, dry_run: bool) -> Result<()> {
-    if dry_run {
-        return Ok(());
-    }
-    let confirmed = args
-        .get("confirm")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if !confirmed {
-        return Err(DiffSliceError::Config(format!(
-            "`{tool}` modifies local Git refs. Present a read-only preview first (or pass `dry_run: true`), get user approval, then re-invoke with `confirm: true`."
-        )));
-    }
-    Ok(())
+fn serialize(data: impl serde::Serialize) -> Result<Value> {
+    serde_json::to_value(data).map_err(|e| DiffSliceError::Environment(e.to_string()))
 }
 
-fn dispatch_tool(name: &str, args: &Value) -> Result<String> {
-    match name {
-        "diffslice_plan" => {
-            let repo = open_repo(args)?;
-            let mut cfg = RepoConfig::load_from_repo(&repo.root)?.into_runtime();
-            apply_json_cfg(args, &mut cfg);
-            let range = repo.resolve_range(&RangeOptions {
-                range: args.get("range").and_then(Value::as_str),
-                uncommitted: args
-                    .get("uncommitted")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                staged: args.get("staged").and_then(Value::as_bool).unwrap_or(false),
-                no_untracked: args
-                    .get("no_untracked")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                excludes: &[],
-            })?;
-            let file_diffs = extract_file_diffs(&repo, &range.base_tree, &range.target_tree)?;
-            let changed_paths: Vec<String> = file_diffs.iter().map(|f| f.path.clone()).collect();
-            let dag = DependencyGraph::build(&repo, &range, &file_diffs, &cfg);
-            let initial = initial_partition(&dag, &cfg);
-            let (oracles, notes) =
-                select_oracles(&repo.root, &dag.detected_languages, &changed_paths, &cfg);
-            let report = converge_and_verify(ConvergeRequest {
-                repo: &repo,
-                range: &range,
-                file_diffs: &file_diffs,
-                dag: &dag,
-                initial_slices: initial,
-                oracles: &oracles,
-                notes,
-                cfg: &cfg,
-            })?;
-            let out = PlanOutput {
-                range: &range,
-                total_files: file_diffs.len(),
-                total_units: dag.units.len(),
-                graph_edges: dag.edge_count,
-                report: &report,
-                emit: None,
-            };
-            serde_json::to_string_pretty(&out)
-                .map_err(|e| DiffSliceError::Environment(e.to_string()))
+fn dispatch_tool(session: &mut Session, name: &str, args: &Value) -> Result<String> {
+    validate_arguments(name, args)?;
+    let writes = !matches!(name, "diffslice_plan" | "diffslice_explain");
+    let dry_run = args["dry_run"] == true;
+    let pending = if writes && !dry_run {
+        if args["confirm"] != true {
+            return Err(invalid(
+                "Preview with dry_run: true, obtain approval, then provide confirm: true and the returned preview_id.",
+            ));
         }
-        "diffslice_explain" => {
-            let repo = open_repo(args)?;
-            let mut cfg = RepoConfig::load_from_repo(&repo.root)?.into_runtime();
-            apply_json_cfg(args, &mut cfg);
-            let range = repo.resolve_range(&RangeOptions {
-                range: args.get("range").and_then(Value::as_str),
-                uncommitted: args
-                    .get("uncommitted")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                staged: args.get("staged").and_then(Value::as_bool).unwrap_or(false),
-                no_untracked: false,
-                excludes: &[],
-            })?;
-            let file_diffs = extract_file_diffs(&repo, &range.base_tree, &range.target_tree)?;
-            let dag = DependencyGraph::build(&repo, &range, &file_diffs, &cfg);
-            let slices = initial_partition(&dag, &cfg);
-            let filter_path = args.get("path").and_then(Value::as_str);
-            let fmt = match args.get("format").and_then(Value::as_str).unwrap_or("json") {
-                "text" => ExplainFormat::Text,
-                "mermaid" => ExplainFormat::Mermaid,
-                "dot" => ExplainFormat::Dot,
-                _ => ExplainFormat::Json,
-            };
-            match fmt {
-                ExplainFormat::Json => {
-                    let rep = build_explain_report(&dag, &slices, filter_path);
-                    serde_json::to_string_pretty(&rep)
-                        .map_err(|e| DiffSliceError::Environment(e.to_string()))
-                }
-                ExplainFormat::Text => {
-                    let rep = build_explain_report(&dag, &slices, filter_path);
-                    Ok(render_explain_text(&rep))
-                }
-                ExplainFormat::Mermaid => Ok(render_explain_mermaid(&dag, &slices, filter_path)),
-                ExplainFormat::Dot => Ok(render_explain_dot(&dag, &slices, filter_path)),
-            }
+        let p = session.consume(&args["preview_id"])?;
+        if name != "diffslice_undo" && args["no_verify"].is_null() {
+            return Err(invalid(
+                "Static writes require explicit no_verify: true on both preview and confirmation.",
+            ));
         }
-        "diffslice_apply" => {
-            let dry_run = args
-                .get("dry_run")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            require_confirm("diffslice_apply", args, dry_run)?;
-            let repo = open_repo(args)?;
-            let mut cfg = RepoConfig::load_from_repo(&repo.root)?.into_runtime();
-            apply_json_cfg(args, &mut cfg);
-            let range = repo.resolve_range(&RangeOptions {
-                range: args.get("range").and_then(Value::as_str),
-                uncommitted: args
-                    .get("uncommitted")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                staged: args.get("staged").and_then(Value::as_bool).unwrap_or(false),
-                no_untracked: args
-                    .get("no_untracked")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                excludes: &[],
-            })?;
-            let file_diffs = extract_file_diffs(&repo, &range.base_tree, &range.target_tree)?;
-            let changed_paths: Vec<String> = file_diffs.iter().map(|f| f.path.clone()).collect();
-            let dag = DependencyGraph::build(&repo, &range, &file_diffs, &cfg);
-            let initial = initial_partition(&dag, &cfg);
-            let (oracles, notes) =
-                select_oracles(&repo.root, &dag.detected_languages, &changed_paths, &cfg);
-            let report = converge_and_verify(ConvergeRequest {
-                repo: &repo,
-                range: &range,
-                file_diffs: &file_diffs,
-                dag: &dag,
-                initial_slices: initial,
-                oracles: &oracles,
-                notes,
-                cfg: &cfg,
-            })?;
-            let prefix = args
-                .get("prefix")
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-                .unwrap_or_else(|| cfg.branch_prefix.clone());
-            let emit_opts = EmitOptions {
-                prefix: prefix.clone(),
-                branch: args
-                    .get("branch")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string),
+        Some(p)
+    } else {
+        if writes {
+            session.pending = None;
+        }
+        None
+    };
+    let repo = open_repo(args)?;
+    let inputs = if writes {
+        Some(Inputs::capture(&repo, name, args)?)
+    } else {
+        None
+    };
+    if pending
+        .as_ref()
+        .is_some_and(|p| Some(&p.inputs) != inputs.as_ref())
+    {
+        return Err(invalid(
+            "Stale preview: repository, source, refs, configuration or arguments changed. Preview again.",
+        ));
+    }
+    let cfg = configure(&repo, args)?;
+    let exclude = array(args, "exclude");
+    let layers = array(args, "layers");
+    let assign = array(args, "assign");
+    let prefix = args["prefix"].as_str();
+    let force = args["force"] == true;
+    let mut stage = |dry_run| match name {
+        "diffslice_restack" => serialize(run_restack(
+            &repo,
+            RestackOptions {
+                prefix,
+                explicit_layers: &layers,
+                onto: args["onto"].as_str(),
                 dry_run,
-                force: args.get("force").and_then(Value::as_bool).unwrap_or(false),
-                prune_prefix: false,
-                submit: false,
-                open_ready: false,
-                commit_style: cfg.commit_style,
-                title_prefix: cfg.title_prefix.clone(),
-                signoff: cfg.signoff,
                 gpg_sign: cfg.gpg_sign,
-                trailers: cfg.trailers.clone(),
-            };
-            let emit_res = match args
-                .get("emit")
-                .and_then(Value::as_str)
-                .unwrap_or("git-stack")
-            {
-                "commits" => {
-                    let br = emit_opts
-                        .branch
-                        .clone()
-                        .unwrap_or_else(|| format!("{}/stacked", prefix.trim_end_matches('/')));
-                    emit_commits(&repo, &range, Some(&dag), &report.slices, &br, &emit_opts)?
-                }
-                _ => emit_git_stack(
-                    &repo,
-                    &range,
-                    Some(&dag),
-                    &report.slices,
-                    &emit_opts,
-                    EmitMode::GitStack,
-                )?,
-            };
-            let out = PlanOutput {
-                range: &range,
-                total_files: file_diffs.len(),
-                total_units: dag.units.len(),
-                graph_edges: dag.edge_count,
-                report: &report,
-                emit: Some(&emit_res),
-            };
-            serde_json::to_string_pretty(&out)
-                .map_err(|e| DiffSliceError::Environment(e.to_string()))
-        }
-        "diffslice_restack" => {
-            let dry_run = args
-                .get("dry_run")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            require_confirm("diffslice_restack", args, dry_run)?;
-            let repo = open_repo(args)?;
-            let mut cfg = RepoConfig::load_from_repo(&repo.root)?.into_runtime();
-            apply_json_cfg(args, &mut cfg);
-            let res = run_restack(
-                &repo,
-                RestackOptions {
-                    prefix: args.get("prefix").and_then(Value::as_str),
-                    explicit_layers: &[],
-                    onto: args.get("onto").and_then(Value::as_str),
-                    dry_run,
-                    gpg_sign: cfg.gpg_sign,
-                    cfg: &cfg,
-                },
-            )?;
-            serde_json::to_string_pretty(&res)
-                .map_err(|e| DiffSliceError::Environment(e.to_string()))
-        }
-        "diffslice_absorb" => {
-            let dry_run = args
-                .get("dry_run")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            require_confirm("diffslice_absorb", args, dry_run)?;
-            let repo = open_repo(args)?;
-            let mut cfg = RepoConfig::load_from_repo(&repo.root)?.into_runtime();
-            apply_json_cfg(args, &mut cfg);
-            let res = run_absorb(
-                &repo,
-                AbsorbOptions {
-                    prefix: args.get("prefix").and_then(Value::as_str),
-                    explicit_layers: &[],
-                    staged: args.get("staged").and_then(Value::as_bool).unwrap_or(false),
-                    no_untracked: true,
-                    excludes: &[],
-                    dry_run,
-                    gpg_sign: cfg.gpg_sign,
-                    cfg: &cfg,
-                },
-            )?;
-            serde_json::to_string_pretty(&res)
-                .map_err(|e| DiffSliceError::Environment(e.to_string()))
-        }
-        "diffslice_undo" => {
-            require_confirm("diffslice_undo", args, false)?;
-            let repo = open_repo(args)?;
-            let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
-            let res = run_undo(&repo, force)?;
-            serde_json::to_string_pretty(&res)
-                .map_err(|e| DiffSliceError::Environment(e.to_string()))
-        }
-        other => Err(DiffSliceError::Config(format!(
-            "unknown MCP tool `{other}`"
-        ))),
-    }
-}
+                cfg: &cfg,
+            },
+        )?),
+        "diffslice_absorb" => serialize(run_absorb(
+            &repo,
+            AbsorbOptions {
+                prefix,
+                explicit_layers: &layers,
+                assign: &assign,
+                staged: args["staged"] == true,
+                no_untracked: args["no_untracked"] == true,
+                excludes: &exclude,
+                dry_run,
+                gpg_sign: cfg.gpg_sign,
+                cfg: &cfg,
+            },
+        )?),
+        "diffslice_undo" => serialize(run_undo_preview(&repo, force, dry_run)?),
+        _ => Err(invalid("unsupported stack operation")),
+    };
 
-fn apply_json_cfg(args: &Value, cfg: &mut crate::config::RuntimeConfig) {
-    if let Some(v) = args.get("max_loc").and_then(Value::as_u64) {
-        cfg.max_loc = (v as usize).max(1);
+    let authorize = |action: &mut dyn FnMut(bool) -> Result<Value>| -> Result<String> {
+        let preview = action(true)?;
+        let inputs = inputs.ok_or_else(|| invalid("expected a mutating operation"))?;
+        if inputs != Inputs::capture(&repo, name, args)? {
+            return Err(invalid("Repository changed during preview. Preview again."));
+        }
+        if let Some(p) = pending {
+            if p.at.elapsed() >= TTL || decision(&preview) != p.result {
+                return Err(invalid(
+                    "The preview expired or the planned result changed. Preview again.",
+                ));
+            }
+            Ok(action(false)?.to_string())
+        } else {
+            Ok(session.save(inputs, preview).to_string())
+        }
+    };
+    if !matches!(
+        name,
+        "diffslice_plan" | "diffslice_explain" | "diffslice_apply"
+    ) {
+        return authorize(&mut stage);
     }
-    if let Some(v) = args.get("max_slices").and_then(Value::as_u64) {
-        cfg.max_slices = (v as usize).max(1);
+    let range = repo.resolve_range(&RangeOptions {
+        range: args["range"].as_str(),
+        uncommitted: args["uncommitted"] == true,
+        staged: args["staged"] == true,
+        no_untracked: args["no_untracked"] == true,
+        excludes: &exclude,
+    })?;
+    if name == "diffslice_explain" {
+        let file_diffs = extract_file_diffs(&repo, &range.base_tree, &range.target_tree)?;
+        let dag = DependencyGraph::build(&repo, &range, &file_diffs, &cfg)?;
+        let slices = initial_partition_with_owners(&repo.root, &dag, &cfg);
+        let path = args["path"].as_str();
+        return Ok(match args["format"].as_str() {
+            Some("text") => render_explain_text(&build_explain_report(&dag, &slices, path)),
+            Some("mermaid") => render_explain_mermaid(&dag, &slices, path),
+            Some("dot") => render_explain_dot(&dag, &slices, path),
+            _ => serialize(build_explain_report(&dag, &slices, path))?.to_string(),
+        });
     }
-    if let Some(v) = args.get("verify_cmd").and_then(Value::as_str) {
-        cfg.verify_cmd = Some(v.to_string());
+    let (total_files, dag, report) = crate::engine::plan(&repo, &range, &cfg)?;
+    let output = |emit: Option<&crate::emit::EmitResult>| {
+        serialize(PlanOutput {
+            range: &range,
+            total_files,
+            total_units: dag.units.len(),
+            graph_edges: dag.edge_count,
+            report: &report,
+            emit,
+        })
+    };
+    if name == "diffslice_plan" {
+        return Ok(output(None)?.to_string());
     }
-    if let Some(v) = args.get("no_verify").and_then(Value::as_bool) {
-        cfg.no_verify = v;
-    }
-    if let Some(v) = args.get("split_new_files").and_then(Value::as_bool) {
-        cfg.split_new_files = v;
-    }
+    let prefix = prefix.unwrap_or(&cfg.branch_prefix);
+    authorize(&mut |dry_run| {
+        if !dry_run {
+            crate::engine::write_allowed(&report, args["no_verify"] == true)?;
+        }
+        let opts = EmitOptions {
+            prefix: prefix.to_string(),
+            branch: args["branch"].as_str().map(str::to_owned),
+            dry_run,
+            force,
+            prune_prefix: false,
+            submit: false,
+            open_ready: false,
+            commit_style: cfg.commit_style,
+            title_prefix: cfg.title_prefix.clone(),
+            signoff: cfg.signoff,
+            gpg_sign: cfg.gpg_sign,
+            trailers: cfg.trailers.clone(),
+        };
+        let res = if args["emit"] == "commits" {
+            let branch = opts
+                .branch
+                .clone()
+                .unwrap_or_else(|| format!("{}/stacked", prefix.trim_end_matches('/')));
+            emit_commits(&repo, &range, Some(&dag), &report.slices, &branch, &opts)?
+        } else {
+            emit_git_stack(
+                &repo,
+                &range,
+                Some(&dag),
+                &report.slices,
+                &opts,
+                EmitMode::GitStack,
+            )?
+        };
+        output(Some(&res))
+    })
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previews_expire_and_cannot_cross_sessions() {
+        let inputs = Inputs {
+            name: "diffslice_undo".into(),
+            args: json!({}),
+            root: PathBuf::new(),
+            head: String::new(),
+            branch: vec![],
+            refs: vec![],
+            index: vec![],
+            config: None,
+            git_policy: vec![],
+            tracked_worktree: None,
+        };
+        let mut session = Session::default();
+        let preview = session.save(inputs, json!({}));
+        let id = &preview["preview_id"];
+        assert!(Session::default().consume(id).is_err());
+        session.pending.as_mut().unwrap().at -= TTL;
+        assert!(session.consume(id).is_err());
+        assert!(session.pending.is_none());
+    }
 
     #[test]
     fn mcp_initialize_tools_list_and_confirm_guard() {

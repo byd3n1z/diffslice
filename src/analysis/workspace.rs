@@ -101,7 +101,7 @@ impl WorkspaceMap {
     /// source files or an existing workspace barrel entrypoint (`src/index.ts`).
     pub fn resolve_package_specifier(
         &self,
-        repo_root: &Path,
+        _repo_root: &Path,
         specifier: &str,
         known_paths: &std::collections::HashSet<String>,
     ) -> Vec<String> {
@@ -151,12 +151,6 @@ impl WorkspaceMap {
                 return vec![entry.clone()];
             }
         }
-        for entry in &entrypoints {
-            if repo_root.join(entry).is_file() {
-                return vec![entry.clone()];
-            }
-        }
-
         let src_prefix = format!("{pkg_dir}/src/");
         let mut fallback: Vec<String> = known_paths
             .iter()
@@ -244,6 +238,9 @@ fn expand_workspace_glob(repo_root: &Path, pattern: &str) -> Vec<PathBuf> {
         .trim_start_matches("./")
         .trim_end_matches('/')
         .replace('\\', "/");
+    if !super::tree_view::safe_relative(&clean) {
+        return Vec::new();
+    }
     if let Some(prefix) = clean.strip_suffix("/*") {
         let base = repo_root.join(prefix);
         let mut out = Vec::new();

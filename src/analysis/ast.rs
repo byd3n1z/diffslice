@@ -91,6 +91,7 @@ pub struct RustModDecl {
 #[derive(Debug, Clone, Default)]
 pub struct FileAnalysis {
     pub language: Option<Language>,
+    pub fallback_reason: Option<&'static str>,
     pub package_name: Option<String>,
     pub blocks: Vec<AstBlock>,
     pub imports: Vec<ImportRef>,
@@ -99,6 +100,22 @@ pub struct FileAnalysis {
     pub is_mostly_types: bool,
     pub migration: MigrationMeta,
     pub rust_mod_decls: Vec<RustModDecl>,
+}
+
+impl FileAnalysis {
+    /// Parser coverage, distinct from type checking and compiler verification.
+    pub fn coverage(&self) -> &'static str {
+        if self.fallback_reason.is_some() {
+            "fallback"
+        } else if matches!(
+            self.language,
+            Some(Language::TypeScript | Language::JavaScript | Language::Python)
+        ) {
+            "complete"
+        } else {
+            "partial"
+        }
+    }
 }
 
 /// Analyze a source file using 100% pure-Rust parsers (`oxc_parser` for TS/JS,
@@ -118,6 +135,13 @@ pub fn analyze_source(path: &str, text: &str) -> FileAnalysis {
         Language::Other => FileAnalysis::default(),
     };
     analysis.language = Some(lang);
+    if analysis
+        .blocks
+        .windows(2)
+        .any(|w| (w[0].is_import || w[1].is_import) && w[0].end_line > w[1].start_line)
+    {
+        analysis.fallback_reason = Some("multiple statements on an import line");
+    }
     analysis
 }
 
@@ -126,13 +150,36 @@ fn analyze_ts_js(path: &str, text: &str) -> FileAnalysis {
     let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::ts());
     let ret = Parser::new(&allocator, text, source_type).parse();
 
+    if !ret.diagnostics.is_empty() {
+        return FileAnalysis {
+            fallback_reason: Some("TypeScript / JavaScript parse error"),
+            ..Default::default()
+        };
+    }
     let line_starts = compute_line_starts(text);
     let mut analysis = FileAnalysis::default();
     let mut type_decl_count = 0usize;
     let mut value_decl_count = 0usize;
     let mut seen_specifiers: BTreeSet<String> = BTreeSet::new();
 
+    // The import ledger works at file scope. Keep the complete source when an
+    // inner binding could be mistaken for an imported reference in a partial body.
+    let mut locals = Vec::new();
     for stmt in &ret.program.body {
+        match stmt {
+            Statement::FunctionDeclaration(f) => ts_local_names(f, &mut locals),
+            Statement::ExportDeclaration(d) => {
+                if let Declaration::FunctionDeclaration(f) = &d.declaration {
+                    ts_local_names(f, &mut locals);
+                }
+            }
+            Statement::ExportDefaultDeclaration(d) => {
+                if let ExportDefaultDeclarationKind::FunctionDeclaration(f) = &d.declaration {
+                    ts_local_names(f, &mut locals);
+                }
+            }
+            _ => {}
+        }
         let span = stmt.span();
         let start_line = byte_to_line(&line_starts, span.start as usize);
         let end_line = byte_to_line(&line_starts, span.end.saturating_sub(1) as usize) + 1;
@@ -310,6 +357,16 @@ fn analyze_ts_js(path: &str, text: &str) -> FileAnalysis {
         });
     }
 
+    if !locals.is_empty()
+        && analysis
+            .imports
+            .iter()
+            .filter(|i| !i.is_reexport)
+            .flat_map(|i| &i.symbols)
+            .any(|name| locals.contains(name))
+    {
+        analysis.fallback_reason = Some("local binding shadows an import");
+    }
     // Also capture dynamic `import("...")` and `require("...")` references for lazy routes/chunks.
     let dyn_re =
         Regex::new(r#"(?:\bimport|\brequire)\s*\(\s*['"]([^'"]+)['"]\s*\)"#).expect("valid regex");
@@ -327,6 +384,24 @@ fn analyze_ts_js(path: &str, text: &str) -> FileAnalysis {
 
     analysis.is_mostly_types = type_decl_count > 0 && value_decl_count == 0;
     analysis
+}
+
+fn ts_local_names(function: &oxc_ast::ast::Function<'_>, names: &mut Vec<String>) {
+    for p in &function.params.items {
+        collect_binding_names(&p.pattern, names);
+    }
+    if let Some(p) = &function.params.rest {
+        collect_binding_names(&p.rest.argument, names);
+    }
+    if let Some(body) = &function.body {
+        for stmt in &body.statements {
+            if let Statement::VariableDeclaration(decl) = stmt {
+                for v in &decl.declarations {
+                    collect_binding_names(&v.id, names);
+                }
+            }
+        }
+    }
 }
 
 fn extract_ts_declaration(decl: &Declaration<'_>) -> (Vec<String>, bool) {
@@ -403,6 +478,7 @@ fn export_name_to_string(name: &ModuleExportName<'_>) -> String {
 fn analyze_python(path: &str, text: &str) -> FileAnalysis {
     let mut analysis = FileAnalysis::default();
     let Ok(suite) = py_ast::Suite::parse(text, path) else {
+        analysis.fallback_reason = Some("Python parse error");
         return analysis;
     };
 
@@ -410,7 +486,16 @@ fn analyze_python(path: &str, text: &str) -> FileAnalysis {
     let mut class_count = 0usize;
     let mut func_count = 0usize;
 
+    let mut locals = BTreeSet::new();
+    let mut imported = BTreeSet::new();
     for stmt in &suite {
+        match stmt {
+            py_ast::Stmt::FunctionDef(f) => py_local_names(&f.args, &f.body, &mut locals),
+            py_ast::Stmt::AsyncFunctionDef(f) => py_local_names(&f.args, &f.body, &mut locals),
+            py_ast::Stmt::Import(i) => py_alias_names(&i.names, &mut imported),
+            py_ast::Stmt::ImportFrom(i) => py_alias_names(&i.names, &mut imported),
+            _ => {}
+        }
         let range = stmt.range();
         let start_byte: usize = range.start().into();
         let end_byte: usize = range.end().into();
@@ -514,6 +599,9 @@ fn analyze_python(path: &str, text: &str) -> FileAnalysis {
         });
     }
 
+    if !locals.is_disjoint(&imported) || !analysis.defined_symbols.is_disjoint(&imported) {
+        analysis.fallback_reason = Some("local binding shadows an import");
+    }
     analysis.is_mostly_types = class_count > 0
         && (func_count == 0
             || path.contains("model")
@@ -521,6 +609,45 @@ fn analyze_python(path: &str, text: &str) -> FileAnalysis {
             || path.contains("serializer")
             || path.contains("types"));
     analysis
+}
+
+fn py_alias_names(aliases: &[py_ast::Alias], out: &mut BTreeSet<String>) {
+    for alias in aliases {
+        let name = alias
+            .asname
+            .as_ref()
+            .map(|n| n.as_str())
+            .unwrap_or_else(|| alias.name.as_str().split('.').next().unwrap_or_default());
+        out.insert(name.to_string());
+    }
+}
+
+fn py_local_names(args: &py_ast::Arguments, body: &[py_ast::Stmt], out: &mut BTreeSet<String>) {
+    for arg in args
+        .posonlyargs
+        .iter()
+        .chain(&args.args)
+        .chain(&args.kwonlyargs)
+    {
+        out.insert(arg.def.arg.to_string());
+    }
+    for arg in args.vararg.iter().chain(&args.kwarg) {
+        out.insert(arg.arg.to_string());
+    }
+    for stmt in body {
+        match stmt {
+            py_ast::Stmt::Import(i) => py_alias_names(&i.names, out),
+            py_ast::Stmt::ImportFrom(i) => py_alias_names(&i.names, out),
+            py_ast::Stmt::Assign(a) => {
+                for name in &a.targets {
+                    if let py_ast::Expr::Name(n) = name {
+                        out.insert(n.id.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn record_py_import(imp: &py_ast::StmtImport, analysis: &mut FileAnalysis) {

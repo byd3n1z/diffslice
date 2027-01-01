@@ -1,11 +1,9 @@
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use regex::Regex;
 use serde_json::Value;
 
-use crate::analysis::rust_resolver::discover_cargo_crates;
 use crate::error::Result;
 use crate::oracle::{
     Diagnostic, Oracle, OracleContext, OracleOutcome, OracleScope, Severity,
@@ -17,13 +15,12 @@ use crate::oracle::{
 /// while keeping incremental slice checks fast).
 pub struct RustOracle {
     cargo_bin: PathBuf,
-    affected_packages: Vec<String>,
     label: String,
     scope: OracleScope,
 }
 
 impl RustOracle {
-    pub fn detect(repo_root: &Path, changed_paths: &[String]) -> (Option<Self>, Vec<String>) {
+    pub fn detect(repo_root: &Path, _changed_paths: &[String]) -> (Option<Self>, Vec<String>) {
         let mut notes = Vec::new();
         if !repo_root.join("Cargo.toml").is_file() {
             return (None, notes);
@@ -36,31 +33,9 @@ impl RustOracle {
             return (None, notes);
         };
 
-        let crates = discover_cargo_crates(repo_root);
-        let mut affected = BTreeSet::new();
-        if crates.len() > 1 {
-            for rel in changed_paths {
-                let mut best: Option<&crate::analysis::rust_resolver::RustCrateRoot> = None;
-                for c in &crates {
-                    let matches = c.manifest_dir.is_empty()
-                        || rel.starts_with(&format!("{}/", c.manifest_dir));
-                    if matches && best.is_none_or(|b| c.manifest_dir.len() > b.manifest_dir.len()) {
-                        best = Some(c);
-                    }
-                }
-                if let Some(c) = best {
-                    affected.insert(c.package_name.clone());
-                }
-            }
-        }
-
-        let affected_packages: Vec<String> = affected.into_iter().collect();
-        let label = if affected_packages.is_empty() {
-            "cargo check --all-targets".to_string()
-        } else {
-            format!("cargo check -p {}", affected_packages.join(","))
-        };
-
+        // Unmodified consumers can break when a public API changes. Select
+        // the entire workspace unless the inverse dependency closure is known.
+        let label = "cargo check --workspace --all-targets".to_string();
         let scope = OracleScope {
             extensions: vec!["rs".into(), "toml".into()],
             manifest_names: vec!["cargo.toml".into(), "cargo.lock".into()],
@@ -70,7 +45,6 @@ impl RustOracle {
         (
             Some(Self {
                 cargo_bin,
-                affected_packages,
                 label,
                 scope,
             }),
@@ -80,6 +54,27 @@ impl RustOracle {
 }
 
 impl Oracle for RustOracle {
+    fn cache_identity(&self) -> Option<String> {
+        // The value is session-local and never enters any persisted evidence.
+        if std::env::var_os("DIFFSLICE_CARGO_TARGET_DIR").is_some()
+            || std::env::var_os("RUSTC_WRAPPER").is_some()
+        {
+            return None;
+        }
+        let mut stamps = Vec::new();
+        let compiler = find_executable_in_path("rustc")?;
+        for bin in [&self.cargo_bin, &compiler] {
+            let meta = bin.metadata().ok()?;
+            stamps.push((bin, meta.len(), meta.modified().ok()?));
+        }
+        let vars = std::env::vars_os().collect::<std::collections::BTreeMap<_, _>>();
+        use tiny_keccak::{Hasher, Sha3};
+        let mut digest = Sha3::v256();
+        digest.update(format!("{stamps:?} {vars:?}").as_bytes());
+        let mut bytes = [0; 32];
+        digest.finalize(&mut bytes);
+        Some(format!("{bytes:x?}"))
+    }
     fn name(&self) -> String {
         self.label.clone()
     }
@@ -92,16 +87,13 @@ impl Oracle for RustOracle {
         let mut cmd = Command::new(&self.cargo_bin);
         cmd.current_dir(ctx.worktree_root).args([
             "check",
+            "--workspace",
             "--all-targets",
             "--message-format=json",
         ]);
-        for pkg in &self.affected_packages {
-            cmd.args(["-p", pkg]);
-        }
-
         // Use an isolated warm target dir under `.git/diffslice/cargo-target` so incremental
         // builds stay fast without contending with the developer's main `target/` or IDE lock.
-        if std::env::var_os("CARGO_TARGET_DIR").is_none() {
+        {
             let target_dir = if let Ok(v) = std::env::var("DIFFSLICE_CARGO_TARGET_DIR") {
                 PathBuf::from(v)
             } else {

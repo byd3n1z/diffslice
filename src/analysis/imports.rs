@@ -26,8 +26,78 @@ pub fn extract_referenced_identifiers(lang: Language, code: &str) -> BTreeSet<St
     let len = bytes.len();
     let mut i = 0usize;
 
+    // Each frame stores the enclosing quote, delimiter width and brace depth.
+    // Iterative scanning handles templates nested in expressions without recursion.
+    let mut frames: Vec<(u8, usize, usize)> = Vec::new();
+    let mut literal = false;
+    let ts = matches!(lang, Language::TypeScript | Language::JavaScript);
     while i < len {
         let b = bytes[i];
+        if let Some((q, width, depth)) = frames.last_mut() {
+            if literal {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == *q
+                    && bytes
+                        .get(i..i + *width)
+                        .is_some_and(|s| s.iter().all(|ch| ch == q))
+                {
+                    i += *width;
+                    frames.pop();
+                    literal = false;
+                    continue;
+                }
+                if !ts && bytes[i..].starts_with(b"{{") {
+                    i += 2;
+                    continue;
+                }
+                if (ts && bytes[i..].starts_with(b"${")) || (!ts && b == b'{') {
+                    *depth = 1;
+                    literal = false;
+                    i += if ts { 2 } else { 1 };
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'{' {
+                *depth += 1;
+            }
+            if b == b'}' {
+                *depth -= 1;
+                if *depth == 0 {
+                    literal = true;
+                }
+                i += 1;
+                continue;
+            }
+        }
+        let prefix = if lang == Language::Python && matches!(b, b'\'' | b'"') {
+            let start = (0..i)
+                .rev()
+                .find(|&n| !is_ident_continue(bytes[n]))
+                .map_or(0, |n| n + 1);
+            &bytes[start..i]
+        } else {
+            &[]
+        };
+        if (ts && b == b'`')
+            || [b"f".as_slice(), b"fr", b"rf"]
+                .iter()
+                .any(|s| prefix.eq_ignore_ascii_case(s))
+        {
+            let width = if !ts && bytes[i..].starts_with(&[b, b, b]) {
+                3
+            } else {
+                1
+            };
+            frames.push((b, width, 0));
+            i += width;
+            literal = true;
+            continue;
+        }
 
         // Skip line comments (`//` for C-like, `#` for Python).
         if matches!(
@@ -152,7 +222,12 @@ pub fn extract_referenced_identifiers(lang: Language, code: &str) -> BTreeSet<St
                 i += 1;
             }
             if let Ok(ident) = std::str::from_utf8(&bytes[start..i]) {
-                out.insert(ident.to_string());
+                let f_prefix = lang == Language::Python
+                    && bytes.get(i).is_some_and(|ch| matches!(*ch, b'\'' | b'"'))
+                    && matches!(ident.to_ascii_lowercase().as_str(), "f" | "fr" | "rf");
+                if !f_prefix {
+                    out.insert(ident.to_string());
+                }
             }
             continue;
         }
@@ -164,11 +239,11 @@ pub fn extract_referenced_identifiers(lang: Language, code: &str) -> BTreeSet<St
 }
 
 fn is_ident_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_' || b == b'$'
+    !b.is_ascii() || b.is_ascii_alphabetic() || b == b'_' || b == b'$'
 }
 
 fn is_ident_continue(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+    !b.is_ascii() || b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
 /// Extract atomic `ImportBinding`s from the import blocks of a parsed source file.

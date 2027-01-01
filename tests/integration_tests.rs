@@ -511,6 +511,13 @@ fn scratch_worktree_link_cleanup_preserves_root_node_modules() {
     );
 
     // Scratch worktree must be removed AND root node_modules must remain intact!
+    assert_eq!(
+        git(root, &["worktree", "list", "--porcelain"])
+            .lines()
+            .filter(|s| s.starts_with("worktree "))
+            .count(),
+        1
+    );
     assert!(!root.join(".git/diffslice/worktree").exists());
     assert_eq!(
         fs::read_to_string(root.join("node_modules/sentinel/index.js")).unwrap(),
@@ -1161,6 +1168,7 @@ fn plan_save_edit_and_apply_from_plan_with_custom_title_and_signoff() {
             "apply",
             "--from-plan",
             &plan_str,
+            "--no-verify",
             "--signoff",
             "--emit",
             "git-stack",
@@ -1835,7 +1843,7 @@ fn monorepo_workspace_dist_to_src_and_unchanged_barrel_bridge() {
 }
 
 #[test]
-fn oracle_cache_skips_unchanged_scoped_slices_and_parallel_jobs_work() {
+fn custom_oracles_never_skip_scoped_slices_and_parallel_jobs_work() {
     let tmp = init_repo();
     let root = tmp.path();
 
@@ -1895,10 +1903,8 @@ languages = ["py"]
     let slices = v["report"]["slices"].as_array().unwrap().len();
     assert!(slices >= 3, "expected >= 3 slices: {stdout}");
     let cache_hits = v["report"]["oracle_cache_hits"].as_u64().unwrap();
-    assert!(
-        cache_hits >= 2,
-        "expected >= 2 scoped oracle cache hits across polyglot/docs slices: {stdout}"
-    );
+    assert_eq!(cache_hits, 0);
+    assert_eq!(v["report"]["oracle_runs"].as_u64(), Some(slices as u64 * 2));
 }
 
 #[test]
@@ -2310,7 +2316,17 @@ fn clean_removes_stale_and_merged_prefix_branches_safely() {
 
     // 4. Switch back to main and delete remaining b2 cleanly.
     git(root, &["checkout", "main"]);
-    let (cf, outf, errf) = run_diffslice(root, &["--json", "clean", "--prefix", "slice/cleanup"]);
+    let (cf, outf, errf) = run_diffslice(
+        root,
+        &[
+            "--json",
+            "clean",
+            "--prefix",
+            "slice/cleanup",
+            "--include-unmerged",
+            &b2,
+        ],
+    );
     assert_eq!(cf, 0, "stderr: {errf}");
     let vf: Value = serde_json::from_str(&outf).unwrap();
     assert_eq!(vf["deleted_branches"], serde_json::json!([b2]));
@@ -3045,5 +3061,187 @@ fn git_overlay_fs_does_not_leak_dirty_host_files_on_unchecked_out_branch() {
     assert_eq!(
         v["total_edges"], 0,
         "dirty host working tree must not leak edges into unchecked-out branch: {stdout}"
+    );
+}
+
+fn replay_fixture() -> (TempDir, std::path::PathBuf, Value) {
+    let dir = init_repo();
+    let root = dir.path();
+    write_file(root,"check.cjs",b"const f=require('fs'); if(f.existsSync('src/core/a.ts')&&!f.existsSync('src/types/inv.ts'))process.exit(1)");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "base"]);
+    git(root, &["checkout", "-b", "feature"]);
+    write_file(
+        root,
+        "src/types/inv.ts",
+        b"export interface Inv { id: string }\n",
+    );
+    write_file(
+        root,
+        "src/core/a.ts",
+        b"import {Inv} from '../types/inv';\nexport const get=(i:Inv)=>i.id;\n",
+    );
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "target"]);
+    let path = root.join("saved.json");
+    let (rc, stdout, err) = run_diffslice(
+        root,
+        &[
+            "--json",
+            "plan",
+            "main..feature",
+            "--max-loc",
+            "1",
+            "--verify-cmd",
+            "node check.cjs",
+            "--save-plan",
+            path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(rc, 0, "{stdout} {err}");
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["schema_version"], 2);
+    assert_eq!(saved["report"]["slices"].as_array().unwrap().len(), 2);
+    (dir, path, saved)
+}
+
+#[test]
+fn r01_r03_reject_invalid_saved_boundaries_and_discard_history() {
+    let (dir, path, original) = replay_fixture();
+    let root = dir.path();
+    let refs = git(root, &["show-ref"]);
+    let index = git(root, &["write-tree"]);
+    for mutation in [
+        "reverse",
+        "version",
+        "repeat",
+        "empty",
+        "missing",
+        "mismatch",
+        "dictionary",
+        "title",
+    ] {
+        let mut plan = original.clone();
+        let slices = plan["report"]["slices"].as_array_mut().unwrap();
+        match mutation {
+            "reverse" => slices.reverse(),
+            "version" => plan["schema_version"] = 123.into(),
+            "repeat" => {
+                let id = slices[0]["unit_ids"][0].clone();
+                slices[1]["unit_ids"].as_array_mut().unwrap().push(id);
+            }
+            "empty" => slices[0]["unit_ids"] = serde_json::json!([]),
+            "missing" => {
+                slices.pop();
+            }
+            "mismatch" => plan["range"]["base_tree"] = plan["range"]["target_tree"].clone(),
+            "dictionary" => plan["analysis"]["unit_keys"][0] = "stale".into(),
+            "title" => slices[0]["custom_title"] = "a\nb".into(),
+            _ => unreachable!(),
+        }
+        fs::write(&path, serde_json::to_vec(&plan).unwrap()).unwrap();
+        let (rc, out, err) = run_diffslice(
+            root,
+            &[
+                "--json",
+                "apply",
+                "--from-plan",
+                path.to_str().unwrap(),
+                "--no-verify",
+            ],
+        );
+        assert_eq!(rc, 4, "{mutation}: {out} {err}");
+        assert_eq!(git(root, &["show-ref"]), refs);
+        assert_eq!(git(root, &["write-tree"]), index);
+    }
+    let mut stale = original.clone();
+    stale["report"]["oracle_runs"] = 135.into();
+    stale["report"]["slices"][0]["custom_title"] = "feat: invoice".into();
+    fs::write(&path, serde_json::to_vec(&stale).unwrap()).unwrap();
+    let (rc, out, err) = run_diffslice(
+        root,
+        &[
+            "--json",
+            "apply",
+            "--from-plan",
+            path.to_str().unwrap(),
+            "--no-verify",
+            "--dry-run",
+        ],
+    );
+    assert_eq!(rc, 0, "{err} {out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["report"]["oracle_runs"], 0);
+    assert_eq!(v["report"]["slices"][0]["verified"], false);
+    assert_eq!(v["report"]["slices"][0]["custom_title"], "feat: invoice");
+    let (rc, _, _) = run_diffslice(
+        root,
+        &[
+            "apply",
+            "--from-plan",
+            path.to_str().unwrap(),
+            "--verify-cmd",
+            "node -e \"process.exit(1)\"",
+        ],
+    );
+    assert_eq!(rc, 2);
+    assert_eq!(git(root, &["show-ref"]), refs);
+}
+
+#[test]
+fn r10_r11_r12_verify_cli_precedence_and_static_comparison() {
+    let (dir, _, _) = replay_fixture();
+    let root = dir.path();
+    write_file(
+        root,
+        ".diffslice.toml",
+        b"no_verify = true\nverify_cmd = 'node -e \"process.exit(1)\"'\n",
+    );
+    for args in [
+        &["--json", "plan", "HEAD..HEAD"][..],
+        &["plan", "HEAD..HEAD", "--format", "json"],
+        &["plan", "HEAD..HEAD", "--format=json"],
+    ] {
+        let (rc, out, err) = run_diffslice(root, args);
+        assert_eq!(rc, 2, "{out} {err}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["error"]["kind"], "empty_diff");
+    }
+    let (rc, out, err) = run_diffslice(
+        root,
+        &[
+            "verify",
+            "main",
+            "feature",
+            "--verify-cmd",
+            "node check.cjs",
+        ],
+    );
+    assert_eq!(rc, 0, "{out} {err}");
+    let (rc, _, _) = run_diffslice(
+        root,
+        &[
+            "verify",
+            "main",
+            "feature",
+            "feature",
+            "--strict",
+            "--verify-cmd",
+            "node check.cjs",
+        ],
+    );
+    assert_ne!(rc, 0);
+    let (rc, out, err) = run_diffslice(root, &["plan", "main..feature", "--compare", "--json"]);
+    assert_eq!(rc, 0, "{out} {err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["result"], "static");
+    assert_eq!(
+        v["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["strategies"].as_array().unwrap().len())
+            .sum::<usize>(),
+        3
     );
 }

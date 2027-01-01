@@ -41,10 +41,31 @@ pub struct ConfiguredOracle {
     pub path_prefixes: Option<Vec<String>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Strategy {
+    #[default]
+    Balanced,
+    Review,
+    Compact,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodegenRule {
+    pub source: String,
+    pub outputs: Vec<String>,
+}
+
 /// Repository-level `.diffslice.toml` configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RepoConfig {
+    pub strategy: Strategy,
+    pub base_owners: bool,
+    pub strict_owners: bool,
+    pub codegen: Vec<CodegenRule>,
+    pub policy: crate::insights::Policy,
+    pub cache: Option<bool>,
     /// Soft line-of-code target per slice (default: 350).
     pub max_loc: Option<usize>,
     /// Maximum number of slices to emit (default: 6).
@@ -94,6 +115,12 @@ pub struct RepoConfig {
 /// Resolved runtime settings after merging `.diffslice.toml` and CLI flags.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeConfig {
+    pub strategy: Strategy,
+    pub base_owners: bool,
+    pub strict_owners: bool,
+    pub codegen: Vec<CodegenRule>,
+    pub policy: crate::insights::Policy,
+    pub cache: bool,
     pub max_loc: usize,
     pub max_slices: usize,
     pub verify_cmd: Option<String>,
@@ -139,6 +166,11 @@ pub fn default_exclude_from_loc() -> Vec<String> {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
+            strategy: Strategy::Balanced,
+            strict_owners: false,
+            codegen: vec![],
+            policy: Default::default(),
+            cache: true,
             max_loc: 350,
             max_slices: 6,
             verify_cmd: None,
@@ -162,6 +194,7 @@ impl Default for RuntimeConfig {
             rules: Vec::new(),
             split_new_files: false,
             jobs: 4,
+            base_owners: false,
             respect_codeowners: false,
         }
     }
@@ -182,6 +215,11 @@ impl RepoConfig {
     pub fn into_runtime(self) -> RuntimeConfig {
         let defaults = RuntimeConfig::default();
         RuntimeConfig {
+            strategy: self.strategy,
+            strict_owners: self.strict_owners,
+            codegen: self.codegen,
+            policy: self.policy,
+            cache: self.cache.unwrap_or(true),
             max_loc: self.max_loc.unwrap_or(defaults.max_loc).max(1),
             max_slices: self.max_slices.unwrap_or(defaults.max_slices).max(1),
             verify_cmd: self.verify_cmd,
@@ -209,9 +247,11 @@ impl RepoConfig {
             rules: self.rules.unwrap_or_default(),
             split_new_files: self.split_new_files.unwrap_or(defaults.split_new_files),
             jobs: self.jobs.unwrap_or(defaults.jobs).max(1),
-            respect_codeowners: self
-                .respect_codeowners
-                .unwrap_or(defaults.respect_codeowners),
+            base_owners: self.base_owners,
+            respect_codeowners: self.strict_owners
+                || self
+                    .respect_codeowners
+                    .unwrap_or(defaults.respect_codeowners),
         }
     }
 }

@@ -4,12 +4,13 @@ pub mod python;
 pub mod rust;
 pub mod typescript;
 
+use crate::analysis::tree_view::TreeView;
+use crate::git::GitRepo;
+use crate::git::worktree::{ScratchWorktree, check_interrupted};
 use std::collections::{BTreeSet, HashMap};
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+mod process;
+pub use process::run_command_with_timeout;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -60,8 +61,7 @@ impl OracleOutcome {
     }
 }
 
-/// File-path scope watched by an oracle, enabling content-addressed memoization when
-/// consecutive slices do not change any files relevant to that oracle.
+/// Select checks for changed files. A matching scope is never a cache identity.
 #[derive(Debug, Clone, Default)]
 pub struct OracleScope {
     pub extensions: Vec<String>,
@@ -111,10 +111,123 @@ pub struct OracleContext<'a> {
 
 pub trait Oracle: Send + Sync {
     fn name(&self) -> String;
+    fn cache_identity(&self) -> Option<String> {
+        None
+    }
     fn scope(&self) -> Option<&OracleScope> {
         None
     }
     fn run(&self, ctx: &OracleContext<'_>) -> Result<OracleOutcome>;
+}
+
+pub type OracleSelection = (Vec<Box<dyn Oracle>>, Vec<String>);
+
+pub fn run_on_commit(
+    repo: &GitRepo,
+    commit: &str,
+    oracle: &dyn Oracle,
+    cfg: &RuntimeConfig,
+) -> Result<OracleOutcome> {
+    let mut outcome = run_in_isolation(repo, commit, None, oracle, cfg)?;
+    // Only allowlisted fields can reach verify's status and error envelopes.
+    outcome.raw_output_snippet = format!(
+        "{} exited with status {}",
+        outcome.oracle_name, outcome.exit_code
+    );
+    for d in &mut outcome.diagnostics {
+        d.raw_line = format!("{} reported a diagnostic", outcome.oracle_name);
+    }
+    Ok(outcome)
+}
+
+/// Never reuse a checker’s dirty disk state, even in serial mode.
+pub(crate) fn run_in_isolation(
+    repo: &GitRepo,
+    commit: &str,
+    tree: Option<&str>,
+    oracle: &dyn Oracle,
+    cfg: &RuntimeConfig,
+) -> Result<OracleOutcome> {
+    check_interrupted()?;
+    let wt = ScratchWorktree::checkout(repo, commit, tree, &cfg.link_paths)?;
+    let result = oracle.run(&OracleContext {
+        worktree_root: &wt.path,
+        repo_root: &repo.root,
+        root_venv: wt.root_venv_dir().as_deref(),
+        pycache_dir: wt.pycache_dir(),
+        cargo_target_dir: &repo.git_dir.join("diffslice").join("cargo-target"),
+        timeout_secs: cfg.oracle_timeout_secs,
+    });
+    wt.cleanup()?;
+    check_interrupted()?;
+    result
+}
+
+pub fn select_stack_oracles(
+    repo: &GitRepo,
+    base_commit: &str,
+    layer_commits: &[String],
+    cfg: &RuntimeConfig,
+) -> Result<OracleSelection> {
+    let mut changed = BTreeSet::new();
+    let mut previous = base_commit;
+    for current in layer_commits {
+        let paths = repo.git_readonly_bytes(&[
+            "diff-tree",
+            "-r",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            previous,
+            current,
+        ])?;
+        for path in paths.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+            changed.insert(
+                std::str::from_utf8(path)
+                    .map_err(|_| DiffSliceError::Git("non-UTF-8 path in layer diff".into()))?
+                    .to_owned(),
+            );
+        }
+        previous = current;
+    }
+    let langs = changed
+        .iter()
+        .map(|p| Language::from_path(p))
+        .filter(|l| *l != Language::Other)
+        .collect();
+    let tree = repo.rev_parse(&format!("{previous}^{{tree}}"))?;
+    let paths = changed.into_iter().collect::<Vec<_>>();
+    let (oracles, notes) = select_tree_oracles(repo, &tree, &langs, &paths, cfg)?;
+    if !cfg.no_verify
+        && let Some(path) = paths
+            .iter()
+            .find(|p| Language::from_path(p) != Language::Other && !covers(&oracles, p))
+    {
+        return Err(DiffSliceError::Oracle(format!(
+            "No compiler oracle covers {path} in this stack. Configure a matching check or pass --verify-cmd."
+        )));
+    }
+    Ok((oracles, notes))
+}
+
+pub(crate) fn covers(oracles: &[Box<dyn Oracle>], path: &str) -> bool {
+    oracles
+        .iter()
+        .any(|o| o.scope().is_none_or(|scope| scope.matches_path(path)))
+}
+
+pub fn select_tree_oracles(
+    repo: &GitRepo,
+    tree: &str,
+    langs: &BTreeSet<Language>,
+    changed: &[String],
+    cfg: &RuntimeConfig,
+) -> Result<OracleSelection> {
+    if cfg.no_verify || cfg.verify_cmd.is_some() {
+        return Ok(select_oracles(&repo.root, langs, changed, cfg));
+    }
+    let view = TreeView::open(repo, tree)?;
+    Ok(select_in(view.root(), &repo.root, langs, changed, cfg))
 }
 
 /// Auto-detect and assemble the compiler/type-checker oracles applicable to this repository.
@@ -124,6 +237,16 @@ pub fn select_oracles(
     changed_paths: &[String],
     cfg: &RuntimeConfig,
 ) -> (Vec<Box<dyn Oracle>>, Vec<String>) {
+    select_in(repo_root, repo_root, detected_languages, changed_paths, cfg)
+}
+
+fn select_in(
+    repo_root: &Path,
+    tools: &Path,
+    detected_languages: &BTreeSet<Language>,
+    changed_paths: &[String],
+    cfg: &RuntimeConfig,
+) -> OracleSelection {
     let mut oracles: Vec<Box<dyn Oracle>> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
 
@@ -140,7 +263,13 @@ pub fn select_oracles(
     // Structured per-service / per-language `[[oracles]]` configured in `.diffslice.toml`.
     if !cfg.oracles.is_empty() {
         for co in &cfg.oracles {
-            if configured_oracle_matches(co, detected_languages, changed_paths) {
+            if changed_paths.iter().any(|path| {
+                configured_oracle_matches(
+                    co,
+                    &BTreeSet::from([Language::from_path(path)]),
+                    std::slice::from_ref(path),
+                )
+            }) {
                 let scope = scope_for_configured_oracle(co);
                 oracles.push(Box::new(CustomOracle::with_scope(
                     co.name.clone(),
@@ -150,13 +279,24 @@ pub fn select_oracles(
                 )));
             }
         }
-        if !oracles.is_empty() {
-            return (oracles, notes);
-        }
+        // Keep auto-detection for language groups not covered by configured checks.
     }
 
     // Infer manifest languages when a diff only touches config/schema files (e.g. `pyproject.toml`).
     let mut effective_langs = detected_languages.clone();
+    if !oracles.is_empty() {
+        effective_langs.retain(|lang| {
+            changed_paths.iter().any(|p| {
+                Language::from_path(p) == *lang
+                    && !oracles
+                        .iter()
+                        .any(|o| o.scope().is_none_or(|scope| scope.matches_path(p)))
+            })
+        });
+        if effective_langs.is_empty() {
+            return (oracles, notes);
+        }
+    }
     if effective_langs.is_empty() {
         if repo_root.join("tsconfig.json").exists() {
             effective_langs.insert(Language::TypeScript);
@@ -175,7 +315,7 @@ pub fn select_oracles(
     if effective_langs.contains(&Language::TypeScript)
         || effective_langs.contains(&Language::JavaScript)
     {
-        let (ts_oracles, ts_notes) = TypeScriptOracle::detect(repo_root, changed_paths);
+        let (ts_oracles, ts_notes) = TypeScriptOracle::detect_in(repo_root, tools, changed_paths);
         for o in ts_oracles {
             oracles.push(Box::new(o));
         }
@@ -183,7 +323,7 @@ pub fn select_oracles(
     }
 
     if effective_langs.contains(&Language::Python) {
-        match PythonOracle::detect(repo_root, cfg.python_checker.as_deref()) {
+        match PythonOracle::detect(tools, cfg.python_checker.as_deref()) {
             Ok((Some(py), py_notes)) => {
                 oracles.push(Box::new(py));
                 notes.extend(py_notes);
@@ -196,10 +336,15 @@ pub fn select_oracles(
             }
         }
         if let Some(extra) = &cfg.python_extra_cmd {
-            oracles.push(Box::new(CustomOracle::new(
+            oracles.push(Box::new(CustomOracle::with_scope(
                 "python-extra",
                 extra.clone(),
                 None,
+                Some(OracleScope {
+                    extensions: vec!["py".into(), "pyi".into()],
+                    manifest_names: vec!["pyproject.toml".into()],
+                    path_prefixes: Vec::new(),
+                }),
             )));
         }
     }
@@ -228,11 +373,11 @@ pub fn select_oracles(
                 oracles.push(Box::new(CustomOracle::with_scope(
                     label,
                     "go test -run=^$ ./...".to_string(),
-                    rel_dir,
+                    rel_dir.clone(),
                     Some(OracleScope {
                         extensions: vec!["go".into()],
                         manifest_names: vec!["go.mod".into(), "go.sum".into(), "go.work".into()],
-                        path_prefixes: Vec::new(),
+                        path_prefixes: rel_dir.into_iter().collect(),
                     }),
                 )));
             }
@@ -303,8 +448,8 @@ fn configured_oracle_matches(
     if let Some(prefixes) = &co.path_prefixes {
         let matched = changed_paths.iter().any(|p| {
             prefixes.iter().any(|pref| {
-                let norm = pref.trim_start_matches("./");
-                p.starts_with(norm)
+                let norm = pref.trim_start_matches("./").trim_end_matches('/');
+                norm.is_empty() || p == norm || p.starts_with(&format!("{norm}/"))
             })
         });
         if !matched {
@@ -325,9 +470,13 @@ fn scope_for_configured_oracle(co: &crate::config::ConfiguredOracle) -> Option<O
             match l.to_ascii_lowercase().as_str() {
                 "ts" | "typescript" | "js" | "javascript" => {
                     extensions.extend(
-                        ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "json"]
-                            .into_iter()
-                            .map(String::from),
+                        if matches!(l.to_ascii_lowercase().as_str(), "js" | "javascript") {
+                            ["js", "jsx", "mjs", "cjs"]
+                        } else {
+                            ["ts", "tsx", "mts", "cts"]
+                        }
+                        .into_iter()
+                        .map(String::from),
                     );
                     manifest_names.extend(
                         ["tsconfig.json", "package.json"]
@@ -360,6 +509,15 @@ fn scope_for_configured_oracle(co: &crate::config::ConfiguredOracle) -> Option<O
                     extensions.extend(["rs", "toml"].into_iter().map(String::from));
                     manifest_names
                         .extend(["cargo.toml", "cargo.lock"].into_iter().map(String::from));
+                }
+                "java" => extensions.push("java".into()),
+                "kt" | "kotlin" => extensions.extend(["kt", "kts"].map(String::from)),
+                "jvm" => extensions.extend(["kt", "kts", "java"].map(String::from)),
+                "cs" | "csharp" | "dotnet" => {
+                    extensions.extend(["cs", "csproj", "sln"].map(String::from))
+                }
+                "schema" | "prisma" | "proto" | "graphql" => {
+                    extensions.extend(["proto", "prisma", "graphql", "gql"].map(String::from))
                 }
                 _ => {}
             }
@@ -471,68 +629,6 @@ fn is_executable_file(path: &Path) -> bool {
 #[cfg(not(unix))]
 fn is_executable_file(path: &Path) -> bool {
     path.is_file()
-}
-
-/// Spawn `cmd` and capture stdout/stderr with an optional wall-clock timeout.
-pub fn run_command_with_timeout(
-    mut cmd: Command,
-    timeout_secs: u64,
-    label: &str,
-) -> Result<(i32, String, String, u128)> {
-    let start = Instant::now();
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| DiffSliceError::Oracle(format!("failed to execute `{label}`: {e}")))?;
-
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-
-    let out_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = stdout_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = stderr_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
-
-    let status = if timeout_secs == 0 {
-        child.wait()?
-    } else {
-        let deadline = Duration::from_secs(timeout_secs);
-        loop {
-            if let Some(st) = child.try_wait()? {
-                break st;
-            }
-            if start.elapsed() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(DiffSliceError::Oracle(format!(
-                    "oracle `{label}` timed out after {timeout_secs}s (adjust with `--oracle-timeout`)"
-                )));
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
-    };
-
-    let stdout_bytes = out_handle.join().unwrap_or_default();
-    let stderr_bytes = err_handle.join().unwrap_or_default();
-    let duration_ms = start.elapsed().as_millis();
-
-    Ok((
-        status.code().unwrap_or(1),
-        String::from_utf8_lossy(&stdout_bytes).to_string(),
-        String::from_utf8_lossy(&stderr_bytes).to_string(),
-        duration_ms,
-    ))
 }
 
 /// Count error diagnostics by `(oracle_name, signature)` for multiset baseline diffing.

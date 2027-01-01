@@ -160,13 +160,8 @@ fn discover_csproj_references(repo_root: &Path) -> BTreeMap<String, BTreeSet<Str
     let ref_re =
         Regex::new(r#"<ProjectReference\s+[^>]*Include\s*=\s*"([^"]+)""#).expect("valid regex");
     let mut stack = vec![repo_root.to_path_buf()];
-    let mut visited = 0usize;
 
     while let Some(dir) = stack.pop() {
-        if visited > 400 {
-            break;
-        }
-        visited += 1;
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -251,26 +246,53 @@ impl SchemaResolver {
         }
     }
 
-    pub fn resolve_proto_import(&self, from_path: &str, import_spec: &str) -> Option<String> {
+    pub fn resolve_proto_import(&self, from_path: &str, import_spec: &str) -> Vec<String> {
         let clean = import_spec.trim().trim_matches('"').replace('\\', "/");
         if self.known_paths.contains(&clean) && clean != from_path {
-            return Some(clean);
+            return vec![clean];
         }
-        // Suffix match for `-I proto/` include roots
-        self.known_paths
+        let mut matches: Vec<_> = self
+            .known_paths
             .iter()
-            .find(|p| *p != from_path && (p.ends_with(&format!("/{clean}")) || *p == &clean))
+            .filter(|p| *p != from_path && p.ends_with(&format!("/{clean}")))
             .cloned()
+            .collect();
+        matches.sort();
+        matches
     }
 
     /// Return modified schema files that a non-schema code file appears to consume via generated
     /// code imports (e.g. `@prisma/client`, `.../pb`, `.../proto`, `.../__generated__`).
-    pub fn matching_schemas_for_code_file(&self, analysis: &FileAnalysis) -> Vec<String> {
+    pub fn matching_schemas_for_code_file(
+        &self,
+        consumer: &str,
+        analysis: &FileAnalysis,
+        rules: &[crate::config::CodegenRule],
+    ) -> Vec<String> {
         if self.schema_files.is_empty() {
             return Vec::new();
         }
         let mut hits = Vec::new();
         for (schema_path, _syms) in &self.schema_files {
+            let mappings: Vec<_> = rules
+                .iter()
+                .filter(|rule| crate::config::path_matches_rule_pattern(schema_path, &rule.source))
+                .collect();
+            if !mappings.is_empty() {
+                if mappings.iter().any(|rule| {
+                    rule.outputs
+                        .iter()
+                        .any(|output| crate::config::path_matches_rule_pattern(consumer, output))
+                }) {
+                    hits.push(schema_path.clone());
+                }
+                continue;
+            }
+            let scope = super::graph::workspace_root_prefix(schema_path);
+            let dest = super::graph::workspace_root_prefix(consumer);
+            if !scope.is_empty() && !dest.is_empty() && scope != dest {
+                continue;
+            }
             let lower = schema_path.to_ascii_lowercase();
             let stem = Path::new(&lower)
                 .file_stem()

@@ -229,6 +229,9 @@ fn parse_package_entry(val: &toml::Value, manifest_dir: &str) -> Option<RustCrat
 
 fn expand_simple_workspace_glob(repo_root: &Path, pattern: &str) -> Vec<PathBuf> {
     let clean = pattern.trim().trim_start_matches("./").replace('\\', "/");
+    if !super::tree_view::safe_relative(&clean) {
+        return Vec::new();
+    }
     if let Some(prefix) = clean.strip_suffix("/*") {
         let base = repo_root.join(prefix);
         let mut out = Vec::new();

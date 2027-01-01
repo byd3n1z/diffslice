@@ -1,4 +1,37 @@
-# DiffSlice Field Benchmarks (`v0.4.0`)
+# Measuring DiffSlice
+
+The v0.5.0 test corpus is defined in [scripts/corpus.json](scripts/corpus.json). Full commit IDs identify the input pairs. A row in this manifest describes a test case, not a passing result. Historical timings below are not predictions for v0.5.0.
+
+| Case | Revision pair | Prepared checkout | Independent check |
+|---|---|---|---|
+| diffslice | v0.1.0 → v0.2.0 | This repository with full history and cached Cargo dependencies | `cargo check --offline --all-targets` |
+| zod | v3.22.3 → v3.22.4 | [Zod](https://github.com/colinhacks/zod), matching local dependencies, project compiler on PATH | `tsc --noEmit --pretty false -p configs/tsconfig.cjs.json` |
+| fastapi | 0.111.0 → 0.111.1 | [FastAPI](https://github.com/fastapi/fastapi), Python environment with matching test dependencies | `python -m pytest -q tests/test_application.py tests/test_annotated.py` |
+| gh | v2.57.0 → v2.58.0 | [GitHub CLI](https://github.com/cli/cli), Go toolchain and module cache populated | `go test -run=^$ <10 changed packages>` |
+
+## Run a trusted checkout
+
+Only use projects and both revisions you trust. A compiler or test runner can execute project code. Use an isolated environment without credentials. Prepare dependencies separately. The runner does not clone repositories or provision environments. Zod uses the CommonJS build, excluding tests. Independent validation copies the prepared node_modules once per run. FastAPI runs two test modules. The Go check compiles all ten changed packages including their tests, without running test cases. Cargo and Go network fetches are disabled. Record your operating system, tool versions, environment lock and dependency preparation with any published result.
+
+```sh
+cargo build --locked --release
+python3 scripts/field_bench.py --case diffslice --repo . --bin target/release/diffslice --out warm.json --runs 10
+python3 scripts/field_bench.py --case diffslice --repo . --bin target/release/diffslice --out cold.json --runs 5 --cold
+```
+
+For a correctness pass, add `--smoke`. This skips warm-up, shares Go build artifacts across profiles, and still independently checks every verified tree. Do not use it to estimate performance. The TypeScript fixture uses TypeScript 4.5.5, @types/node 14.18.63, @types/benchmark 2.1.2, @types/lodash 4.14.191 and benchmark 2.1.4. The Python fixture uses Python 3.12 with pytest 7.4.4, httpx 0.27.0, pydantic 2.11.10, starlette 0.37.2, dirty-equals 0.6.0, trio 0.25.1, python-multipart 0.0.12, email-validator 2.2.0 and anyio 3.7.1. Use Go 1.22.6 and download the module dependencies at both revisions before switching offline.
+
+Use Python 3.11 or newer. On Windows use the .exe path. To run another case, supply the matching case name and checkout path. Choose a fresh output file. The script refuses to overwrite previous results. A missing object, dependency, unsuccessful check, differing checked partition, or failed tree comparison makes the entire run incomplete. Do not include incomplete rows in performance claims.
+
+The runner measures elapsed time outside the process in three profiles (static, verification without cache and verification with cache). Warm runs start with one unmeasured invocation. Cold runs use fresh Go and Cargo build directories, without resetting OS caches. Each checked slice must carry matching clean evidence. Its tree is checked out via a disposable index to a fresh directory and validated independently outside the timer. Raw samples include the tree IDs, counts, execution evidence and binary digest. Report medians and ranges. Use at least 20 warm runs for p95.
+
+Compare on the same machine. Investigate static median regressions over 15% against v0.4.0 and checked regressions over 20% against the correct uncached profile. A fast false success is never a usable baseline. Use `python3 scripts/bench_scale.py <binary> [other-binary]` for generated scaling tests.
+
+## Reading the older table
+
+Only the first row below uses real repository history. The TypeScript and Python cases use generated fixtures with custom checks. The last case uses timed Node processes that return success to model scheduling. Older counts are historical totals and were not independently checked. The original timing columns mixed external static wall time and internal verification time. Compare only measurements made with the new protocol.
+
+## Historical Windows results from v0.4.0
 
 Every number in this report was measured directly on the compiled release binary (`diffslice 0.4.0`, `10,178,048` bytes / ~9.71 MiB, including the interactive Ratatui TUI and built-in MCP server) using [`scripts/run_benchmarks.ps1`](scripts/run_benchmarks.ps1).
 
@@ -48,7 +81,7 @@ Running `diffslice plan v0.1.0..v0.2.0 --max-loc 800 --verbose` on DiffSlice's o
 
 ---
 
-## Reproduce Locally
+## Historical runner (PowerShell on Windows)
 
 ```powershell
 cargo build --release --locked

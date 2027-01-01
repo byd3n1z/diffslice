@@ -17,7 +17,7 @@ pub struct PyResolver {
 
 impl PyResolver {
     pub fn new(
-        repo_root: &Path,
+        _repo_root: &Path,
         known_paths: HashSet<String>,
         configured_roots: &[String],
     ) -> Self {
@@ -54,10 +54,9 @@ impl PyResolver {
                 if d.as_os_str().is_empty() {
                     break;
                 }
-                let abs = repo_root.join(d);
-                if abs.join("pyproject.toml").is_file() {
+                if known_paths.contains(&normalize_posix(&d.join("pyproject.toml"))) {
                     roots_set.insert(d.to_path_buf());
-                    if abs.join("src").is_dir() {
+                    if known_dirs.contains(&normalize_posix(&d.join("src"))) {
                         roots_set.insert(d.join("src"));
                     }
                     break;

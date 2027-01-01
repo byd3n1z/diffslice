@@ -12,7 +12,10 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
   build:
+    needs: ci
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -47,6 +50,11 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Match tag, checkout, Cargo and Action
+        run: python scripts/test_package.py --check-tag
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 
@@ -60,7 +68,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${STAGE}/"
           cp README.md LICENSE-MIT LICENSE-APACHE "dist/${STAGE}/"
           tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
-          rm -rf "dist/${STAGE}"
+
 
       - name: Package release archive (Windows)
         if: matrix.archive == 'zip'
@@ -73,12 +81,14 @@ jobs:
           Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" $stageDir
           Copy-Item "README.md", "LICENSE-MIT", "LICENSE-APACHE" $stageDir
           Compress-Archive -Path $stageDir -DestinationPath "dist\$stage.zip" -Force
-          Remove-Item -Recurse -Force $stageDir
+
+      - name: Verify the exact packaged binary
+        run: python scripts/test_package.py --archive-dir dist --target ${{ matrix.target }}
 
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
-          path: dist/*
+          path: dist/diffslice-*.${{ matrix.archive }}
           if-no-files-found: error
 
   release:
@@ -91,6 +101,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
+          pattern: release-*
           merge-multiple: true
 
       - name: Generate SHA256 checksums
@@ -140,6 +151,19 @@ jobs:
           end
           EOF
 
+      - name: Verify release file set and formula
+        shell: bash
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          test "$(wc -l < SHA256SUMS.txt)" -eq 4
+          sha256sum --check SHA256SUMS.txt
+          for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu; do
+            archive="diffslice-$GITHUB_REF_NAME-$target.tar.gz"
+            grep -Fq "/$archive" diffslice.rb
+            grep -Fq "$(sha256sum "$archive" | cut -d' ' -f1)" diffslice.rb
+          done
+          test -s "diffslice-$GITHUB_REF_NAME-x86_64-pc-windows-msvc.zip"
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:

@@ -1,16 +1,16 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::graph::{DependencyGraph, Layer};
-use crate::config::path_matches_rule_pattern;
 use crate::emit::narrative::compute_slice_symbol_delta;
 use crate::planner::partition::PlannedSlice;
+use regex::Regex;
 
 #[derive(Debug, Clone)]
 struct CodeOwnerRule {
-    pattern: String,
+    pattern: Regex,
     owners: Vec<String>,
 }
 
@@ -18,6 +18,8 @@ struct CodeOwnerRule {
 #[derive(Debug, Clone, Default)]
 pub struct CodeOwnersMap {
     rules: Vec<CodeOwnerRule>,
+    deleted: BTreeMap<String, Vec<String>>,
+    pub warnings: Vec<String>,
 }
 
 impl CodeOwnersMap {
@@ -27,46 +29,60 @@ impl CodeOwnersMap {
             if abs.is_file()
                 && let Ok(text) = std::fs::read_to_string(&abs)
             {
-                return Self::parse(&text);
+                return Self::parse_from(&text, rel);
             }
         }
         Self::default()
     }
 
     pub fn parse(text: &str) -> Self {
-        let mut rules = Vec::new();
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
-                continue;
-            }
-            // Strip inline comments after `#`
-            let clean = trimmed.split('#').next().unwrap_or("").trim();
-            let mut parts = clean.split_whitespace();
-            let Some(raw_pat) = parts.next() else {
+        Self::parse_from(text, "CODEOWNERS")
+    }
+
+    fn parse_from(text: &str, source: &str) -> Self {
+        let mut result = Self::default();
+        for (index, line) in text.lines().enumerate() {
+            let mut tokens = line.split('#').next().unwrap_or("").split_whitespace();
+            let Some(pattern) = tokens.next() else {
                 continue;
             };
-            let owners: Vec<String> = parts.map(ToString::to_string).collect();
-            if !owners.is_empty() {
-                rules.push(CodeOwnerRule {
-                    pattern: raw_pat.to_string(),
-                    owners,
-                });
-            }
+            let Some(pattern) = compile_pattern(pattern) else {
+                result.warnings.push(format!(
+                    "{}:{} unsupported CODEOWNERS pattern",
+                    source,
+                    index + 1
+                ));
+                continue;
+            };
+            // Keep empty owner sets. Later exceptions can deliberately clear a match.
+            let owners = tokens
+                .map(str::to_string)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            result.rules.push(CodeOwnerRule { pattern, owners });
         }
-        Self { rules }
+        result
     }
 
     pub fn is_empty(&self) -> bool {
-        self.rules.is_empty()
+        self.rules.is_empty() && self.deleted.is_empty()
+    }
+
+    pub(crate) fn deleted_path(&mut self, base: &Self, path: &str) {
+        self.deleted
+            .insert(path.to_owned(), base.owners_for_path(path));
     }
 
     /// Resolve the owning teams/handles for `path` (last matching rule wins, per CODEOWNERS spec).
     pub fn owners_for_path(&self, path: &str) -> Vec<String> {
         let norm = path.replace('\\', "/").trim_start_matches('/').to_string();
+        if let Some(owners) = self.deleted.get(&norm) {
+            return owners.clone();
+        }
         let mut matched: Option<&[String]> = None;
         for rule in &self.rules {
-            if codeowners_pattern_matches(&rule.pattern, &norm) {
+            if rule.pattern.is_match(&norm) {
                 matched = Some(&rule.owners);
             }
         }
@@ -90,28 +106,39 @@ impl CodeOwnersMap {
     }
 }
 
-fn codeowners_pattern_matches(raw_pat: &str, norm_path: &str) -> bool {
-    if raw_pat == "*" {
-        return true;
+fn compile_pattern(raw: &str) -> Option<Regex> {
+    if raw.starts_with('!') || raw.contains(['[', ']', '\\']) {
+        return None;
     }
-    let anchored = raw_pat.starts_with('/');
-    let mut pat = raw_pat.trim_start_matches('/').to_string();
-    if pat.ends_with('/') {
-        pat.push_str("**");
+    let pat = raw.trim_end_matches('/');
+    if pat.is_empty() {
+        return None;
     }
-    if anchored {
-        path_matches_rule_pattern(norm_path, &pat)
-    } else if pat.contains('/') {
-        path_matches_rule_pattern(norm_path, &pat)
-            || path_matches_rule_pattern(norm_path, &format!("**/{pat}"))
+    let anchored = pat.contains('/');
+    let mut expr = String::from(if anchored { "^" } else { "(?:^|/)" });
+    let mut chars = pat.trim_start_matches('/').chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '*' if chars.next_if_eq(&'*').is_some() => {
+                if chars.next_if_eq(&'/').is_some() {
+                    expr.push_str("(?:.*/)?")
+                } else {
+                    expr.push_str(".*")
+                }
+            }
+            '*' => expr.push_str("[^/]*"),
+            '?' => expr.push_str("[^/]"),
+            _ => expr.push_str(&regex::escape(&ch.to_string())),
+        }
+    }
+    expr.push_str(if raw.ends_with('/') {
+        "/"
+    } else if !pat.ends_with('*') || !anchored {
+        "(?:/|$)"
     } else {
-        // Unanchored basename/glob like `*.rs` or `Cargo.toml` matches anywhere in the tree.
-        let file_name = Path::new(norm_path)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(norm_path);
-        path_matches_rule_pattern(file_name, &pat) || path_matches_rule_pattern(norm_path, &pat)
-    }
+        "$"
+    });
+    Regex::new(&expr).ok()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

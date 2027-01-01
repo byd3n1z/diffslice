@@ -20,6 +20,12 @@ pub struct PlanOutput<'a> {
 /// Self-contained editable plan file written by `plan --save-plan` and consumed by `apply --from-plan`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedPlan {
+    #[serde(default)]
+    pub plan_id: String,
+    #[serde(default)]
+    pub analysis: Option<crate::engine::PlanIdentity>,
+    #[serde(default)]
+    pub explanation: Option<crate::explain::ExplainReport>,
     pub schema_version: u32,
     pub range: ResolvedRange,
     pub total_files: usize,
@@ -59,6 +65,14 @@ pub fn print_plan_human(out: &PlanOutput<'_>, print_stack_md: bool) {
         out.graph_edges
     );
 
+    if !out.range.excluded_paths.is_empty() {
+        println!(
+            "  filtered target {} → {} (excluded: {})",
+            out.range.raw_target_tree,
+            out.range.target_tree,
+            out.range.excluded_paths.join(", ")
+        );
+    }
     if let Some(warn) = &out.range.dirty_warning {
         println!("  [warn] {warn}");
     }
@@ -107,7 +121,13 @@ pub fn print_plan_human(out: &PlanOutput<'_>, print_stack_md: bool) {
     println!("  ------------------------------------------------------------------------------");
     for s in &out.report.slices {
         let churn = format!("+{}/-{}", s.added_lines, s.removed_lines);
-        let status = if s.verified { "VERIFIED" } else { "STATIC" };
+        let status = out
+            .report
+            .evidence
+            .iter()
+            .find(|e| e.index == s.index)
+            .map(|e| e.result.to_ascii_uppercase())
+            .unwrap_or("STATIC".into());
         let risk = s.risk.as_ref().map(|r| r.level.label()).unwrap_or("low");
         println!(
             "  {:<2} {:<24} {:<11} {:<6} {:<11} {:<7} {}",
@@ -203,7 +223,10 @@ pub fn print_verify_human(out: &VerifyOutput) {
 }
 
 pub fn print_undo_human(res: &UndoResult) {
-    println!("diffslice undo complete:");
+    println!(
+        "diffslice undo ({})",
+        if res.dry_run { "preview" } else { "complete" }
+    );
     for r in &res.reverted_refs {
         println!("  [reverted] {r}");
     }
@@ -218,7 +241,11 @@ pub fn print_clean_human(res: &CleanResult) {
         "diffslice clean ({mode})  prefix=`{}/*`  merged_only={}",
         res.prefix, res.merged_only
     );
-    if res.deleted_branches.is_empty()
+    for b in &res.unmanaged {
+        println!("  [unmanaged] {b}");
+    }
+    if res.unmanaged.is_empty()
+        && res.deleted_branches.is_empty()
         && res.skipped_checked_out.is_empty()
         && res.kept_unmerged.is_empty()
     {
@@ -245,8 +272,8 @@ pub fn print_restack_human(res: &RestackResult) {
     let mode = if res.dry_run { "dry-run" } else { "complete" };
     let short_base = &res.base_commit[..res.base_commit.len().min(8)];
     println!(
-        "diffslice restack ({mode})  onto={short_base}  verified={}",
-        res.verified
+        "diffslice restack ({mode})  onto={short_base}  verified={}  signing_requested={}",
+        res.verified, res.signing_requested
     );
     for l in &res.layers {
         let old_s = &l.old_commit[..l.old_commit.len().min(8)];
@@ -261,15 +288,16 @@ pub fn print_restack_human(res: &RestackResult) {
 pub fn print_absorb_human(res: &AbsorbResult) {
     let mode = if res.dry_run { "dry-run" } else { "complete" };
     println!(
-        "diffslice absorb ({mode})  routed={} file(s)  verified={}  lossless={}",
+        "diffslice absorb ({mode})  routed={} hunk(s)  verified={}  lossless={}  signing_requested={}",
         res.assignments.len(),
         res.verified,
-        res.lossless_verified
+        res.lossless_verified,
+        res.signing_requested
     );
     for a in &res.assignments {
         println!(
-            "  [route] {} -> #{} `{}` ({})",
-            a.path, a.target_layer_index, a.target_branch, a.reason
+            "  [route] {}#{} -> #{} `{}` ({})",
+            a.path, a.hunk_index, a.target_layer_index, a.target_branch, a.reason
         );
     }
     println!();

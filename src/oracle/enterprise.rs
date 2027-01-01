@@ -132,11 +132,7 @@ impl Oracle for JvmOracle {
                         .file_name()
                         .unwrap_or_else(|| std::ffi::OsStr::new("gradlew")),
                 );
-                let mut c = if wt_wrapper.is_file() {
-                    Command::new(wt_wrapper)
-                } else {
-                    Command::new(&self.bin)
-                };
+                let mut c = Command::new(wt_wrapper);
                 if self.has_kotlin {
                     c.args([
                         "compileKotlin",

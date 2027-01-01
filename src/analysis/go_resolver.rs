@@ -34,26 +34,12 @@ impl GoResolver {
                     .or_default()
                     .push(p.clone());
             }
-            if p.ends_with("go.mod") {
+            if p == "go.mod" || p.ends_with("/go.mod") {
                 let dir = Path::new(p)
                     .parent()
                     .map(normalize_posix)
                     .unwrap_or_default();
                 candidate_mod_dirs.insert(dir);
-            }
-            if p.ends_with(".go") {
-                let mut cur = Path::new(p).parent();
-                while let Some(d) = cur {
-                    let rel = normalize_posix(d);
-                    if repo_root.join(d).join("go.mod").is_file() {
-                        candidate_mod_dirs.insert(rel);
-                        break;
-                    }
-                    if d.as_os_str().is_empty() {
-                        break;
-                    }
-                    cur = d.parent();
-                }
             }
         }
 
@@ -71,6 +57,9 @@ impl GoResolver {
 
         let mut modules = Vec::new();
         for rel_dir in candidate_mod_dirs {
+            if !super::tree_view::safe_relative(&rel_dir) {
+                continue;
+            }
             let mod_file = if rel_dir.is_empty() {
                 repo_root.join("go.mod")
             } else {
@@ -86,7 +75,12 @@ impl GoResolver {
             }
         }
         // Longest module path prefix first so nested submodules match before parent module.
-        modules.sort_by_key(|b| std::cmp::Reverse(b.module_path.len()));
+        modules.sort_by(|a, b| {
+            b.module_path
+                .len()
+                .cmp(&a.module_path.len())
+                .then_with(|| a.rel_dir.cmp(&b.rel_dir))
+        });
 
         Self {
             modules,

@@ -10,12 +10,10 @@ use crate::analysis::graph::DependencyGraph;
 use crate::config::RuntimeConfig;
 use crate::error::{DiffSliceError, Result};
 use crate::git::diff::FileDiff;
-use crate::git::synth::{FileSnapshot, PrefixState, verify_lossless_tree, write_prefix_tree};
-use crate::git::worktree::{ScratchWorktree, check_interrupted};
+use crate::git::synth::{PrefixState, verify_lossless_tree, write_prefix_tree};
+use crate::git::worktree::check_interrupted;
 use crate::git::{GitRepo, ResolvedRange};
-use crate::oracle::{
-    Diagnostic, Oracle, OracleContext, OracleOutcome, OracleScope, Severity, count_error_signatures,
-};
+use crate::oracle::{Diagnostic, Oracle, OracleOutcome, Severity, count_error_signatures};
 use crate::planner::partition::{
     PlannedSlice, annotate_slices_with_owners_and_risk, finalize_slices,
 };
@@ -29,6 +27,10 @@ pub struct ConvergenceEvent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConvergenceReport {
+    #[serde(default)]
+    pub plan_id: String,
+    #[serde(default)]
+    pub metrics: Option<crate::engine::PlanMetrics>,
     pub slices: Vec<PlannedSlice>,
     pub oracles_used: Vec<String>,
     pub notes: Vec<String>,
@@ -36,6 +38,8 @@ pub struct ConvergenceReport {
     pub oracle_runs: usize,
     #[serde(default)]
     pub oracle_cache_hits: usize,
+    #[serde(default)]
+    pub evidence: Vec<SliceEvidence>,
     pub events: Vec<ConvergenceEvent>,
     pub lossless_verified: bool,
     pub target_tree_sha: String,
@@ -53,18 +57,35 @@ pub struct ConvergeRequest<'a> {
     pub cfg: &'a RuntimeConfig,
 }
 
-type ScopedFingerprint = Vec<(String, u8, u64, u64, usize)>;
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SliceEvidence {
+    pub index: usize,
+    pub tree_sha: String,
+    pub result: String,
+    pub coverage: String,
+    pub execution: String,
+    pub checks: Vec<String>,
+    pub uncovered_paths: Vec<String>,
+}
 
+#[derive(Default)]
 struct EvalOutcome {
     new_diags: Vec<Diagnostic>,
     opaque_failure: bool,
     sample_failure_msg: Option<String>,
 }
 
-/// Run the Compiler-Oracle Fixpoint Convergence loop (with scoped fingerprint memoization,
-/// parallel multi-oracle execution, Moves 1 & 2, Move 2.5 delta-debug bisection, and Move 3
-/// coalesce fallback) and prove the final tree SHA matches `range.target_tree` byte-for-byte.
+/// Automatic partitioning may repair failing prefixes.
 pub fn converge_and_verify(req: ConvergeRequest<'_>) -> Result<ConvergenceReport> {
+    converge(req, false)
+}
+
+/// Validate each prefix in the supplied order. Never repair a user edit silently.
+pub fn verify_fixed_plan(req: ConvergeRequest<'_>) -> Result<ConvergenceReport> {
+    converge(req, true)
+}
+
+fn converge(req: ConvergeRequest<'_>, fixed: bool) -> Result<ConvergenceReport> {
     let ConvergeRequest {
         repo,
         range,
@@ -79,83 +100,42 @@ pub fn converge_and_verify(req: ConvergeRequest<'_>) -> Result<ConvergenceReport
     let start = Instant::now();
     let oracles_used: Vec<String> = oracles.iter().map(|o| o.name()).collect();
     let mut events = Vec::new();
-    let mut oracle_runs = 0usize;
-    let mut oracle_cache_hits = 0usize;
-    let mut baseline_preexisting_errors = 0usize;
-    let mut oracles_actually_verified = false;
-
-    let mut raw_slices: Vec<Vec<usize>> = initial_slices
-        .into_iter()
-        .map(|s| s.unit_ids)
-        .filter(|u| !u.is_empty())
-        .collect();
-
-    if !oracles.is_empty() && !raw_slices.is_empty() {
-        let mut wt = ScratchWorktree::create(repo, &range.base_commit, &cfg.link_paths)?;
-        let root_venv = wt.root_venv_dir();
-        let pycache_dir = wt.pycache_dir().to_path_buf();
-        let cargo_target_dir = repo.git_dir.join("diffslice").join("cargo-target");
-
-        // 1. Baseline oracle snapshot on full target (`HEAD` / `WORKTREE` / `INDEX`).
-        //    Runs even when `raw_slices.len() == 1` so `VERIFIED` is never stamped without running!
-        let all_unit_ids: Vec<usize> = (0..dag.units.len()).collect();
-        let full_state = PrefixState::build(
-            file_diffs,
-            &dag.units,
-            &dag.analyses,
-            &dag.old_analyses,
-            &all_unit_ids,
-        );
-        wt.materialize(&full_state)?;
-
-        let mut baseline_counts: HashMap<String, usize> = HashMap::new();
-        let mut baseline_exit_codes: HashMap<String, i32> = HashMap::new();
-        // Content-addressed cache of `(oracle_name, scoped_fingerprint)` known to introduce 0 new
-        // errors relative to `baseline_counts`.
-        let mut passing_cache: HashSet<(String, ScopedFingerprint)> = HashSet::new();
-
-        let base_ctx = OracleContext {
-            worktree_root: &wt.path,
-            repo_root: &repo.root,
-            root_venv: root_venv.as_deref(),
-            pycache_dir: &pycache_dir,
-            cargo_target_dir: &cargo_target_dir,
-            timeout_secs: cfg.oracle_timeout_secs,
-        };
-        let baseline_indices: Vec<usize> = (0..oracles.len()).collect();
-        let baseline_outcomes = run_oracles_batch(oracles, &baseline_indices, &base_ctx, cfg.jobs)?;
-        oracle_runs += baseline_outcomes.len();
-
-        for (idx, outcome) in baseline_outcomes.into_iter().enumerate() {
-            let err_count = outcome.error_diagnostics().count();
-            if outcome.exit_code != 0 && err_count == 0 {
-                return Err(DiffSliceError::Oracle(format!(
-                    "Target `{}` fails oracle `{}` (exit {}) with no structured error diagnostics. Fix target first or pass `--no-verify`.\n{}",
-                    range.target_label,
-                    outcome.oracle_name,
-                    outcome.exit_code,
-                    outcome.raw_output_snippet
-                )));
-            }
-            baseline_exit_codes.insert(outcome.oracle_name.clone(), outcome.exit_code);
-            for (sig, cnt) in count_error_signatures(&outcome.oracle_name, &outcome.diagnostics) {
-                *baseline_counts.entry(sig).or_insert(0) += cnt;
-            }
-            // Seed the cache with `full_state`: once all changes for an oracle's scope have
-            // landed in an earlier slice, later unrelated slices (e.g. docs/tests/other langs)
-            // match `full_state` and skip re-running that oracle!
-            if let Some(scope) = oracles[idx].scope() {
-                passing_cache.insert((
-                    outcome.oracle_name.clone(),
-                    scoped_state_fingerprint(&full_state, scope),
-                ));
-            }
+    let mut session = VerificationSession {
+        repo,
+        range,
+        cfg,
+        oracles,
+        baseline: HashMap::new(),
+        exits: HashMap::new(),
+        accepted: HashMap::new(),
+        runs: 0,
+        hits: 0,
+    };
+    let mut baseline_preexisting_errors = 0;
+    if oracles_used.iter().collect::<HashSet<_>>().len() != oracles_used.len() {
+        return Err(DiffSliceError::Config("oracle names must be unique".into()));
+    }
+    let mut raw_slices: Vec<Vec<usize>> =
+        initial_slices.iter().map(|s| s.unit_ids.clone()).collect();
+    let mut membership = vec![false; dag.units.len()];
+    for ids in &raw_slices {
+        if ids.is_empty()
+            || ids
+                .iter()
+                .any(|&u| u >= membership.len() || std::mem::replace(&mut membership[u], true))
+        {
+            return Err(DiffSliceError::Config(
+                "empty slice, unknown or repeated unit in plan".into(),
+            ));
         }
-
-        // Purge any build artifacts created while checking HEAD before verifying Slice 1.
-        wt.purge_generated_artifacts();
-
-        baseline_preexisting_errors = baseline_counts.values().sum();
+    }
+    if membership.contains(&false) {
+        return Err(DiffSliceError::Config(
+            "plan is missing required units".into(),
+        ));
+    }
+    if !oracles.is_empty() && !raw_slices.is_empty() {
+        baseline_preexisting_errors = session.establish_baseline()?;
         if baseline_preexisting_errors > 0 {
             notes.push(format!(
                 "Baseline Diagnostic-Diff mode active: target `{}` has {baseline_preexisting_errors} pre-existing error(s); intermediate slices must introduce 0 new errors.",
@@ -184,29 +164,12 @@ pub fn converge_and_verify(req: ConvergeRequest<'_>) -> Result<ConvergenceReport
                 &prefix_units,
             );
 
-            let eval = evaluate_prefix_state(
-                &mut wt,
-                &prefix_state,
-                oracles,
-                &repo.root,
-                root_venv.as_deref(),
-                &pycache_dir,
-                &cargo_target_dir,
-                cfg,
-                &baseline_counts,
-                &baseline_exit_codes,
-                &mut passing_cache,
-                &mut oracle_runs,
-                &mut oracle_cache_hits,
-            )?;
+            let tree = write_prefix_tree(repo, &range.base_tree, &prefix_state)?;
+            let eval = session.evaluate(&tree)?;
 
             if eval.new_diags.is_empty() && !eval.opaque_failure {
                 if cfg.verbose {
-                    eprintln!(
-                        "  [ok] slice #{}/{} verified cleanly",
-                        k + 1,
-                        raw_slices.len()
-                    );
+                    eprintln!("  [ok] slice #{}/{} accepted", k + 1, raw_slices.len());
                 }
                 k += 1;
                 moves_on_k = 0;
@@ -223,6 +186,13 @@ pub fn converge_and_verify(req: ConvergeRequest<'_>) -> Result<ConvergenceReport
                 );
             }
 
+            if fixed {
+                return Err(DiffSliceError::Oracle(format!(
+                    "Edited slice #{} failed verification ({}). Revise the plan and verify again.",
+                    k + 1,
+                    eval.sample_failure_msg.as_deref().unwrap_or("new errors")
+                )));
+            }
             // Try Move 1 (Pull Provider) and Move 2 (Push Consumer) within the move budget.
             let mut progressed = false;
 
@@ -262,22 +232,11 @@ pub fn converge_and_verify(req: ConvergeRequest<'_>) -> Result<ConvergenceReport
             if !progressed
                 && raw_slices[k + 1].len() >= 4
                 && let Some((pulled, probes)) = try_bisect_pull_from_next(
-                    &mut wt,
+                    &mut session,
                     &prefix_units,
                     &raw_slices[k + 1],
                     file_diffs,
                     dag,
-                    oracles,
-                    &repo.root,
-                    root_venv.as_deref(),
-                    &pycache_dir,
-                    &cargo_target_dir,
-                    cfg,
-                    &baseline_counts,
-                    &baseline_exit_codes,
-                    &mut passing_cache,
-                    &mut oracle_runs,
-                    &mut oracle_cache_hits,
                 )?
             {
                 let total_next = raw_slices[k + 1].len();
@@ -322,14 +281,24 @@ pub fn converge_and_verify(req: ConvergeRequest<'_>) -> Result<ConvergenceReport
                 moves_on_k = 0;
             }
         }
-
-        oracles_actually_verified = oracle_runs > 0;
-        wt.cleanup()?;
     }
 
     // 3. Finalize slice metadata, materialize every prefix tree SHA, and prove losslessness.
     let mut slices = finalize_slices(dag, raw_slices, &cfg.exclude_from_loc);
     annotate_slices_with_owners_and_risk(&repo.root, dag, &mut slices);
+    crate::planner::partition::validate_ownership(dag, &slices, cfg)?;
+    notes.extend(crate::planner::partition::ownership_warnings(
+        dag, &slices, cfg,
+    ));
+    if fixed {
+        for (s, initial) in slices.iter_mut().zip(initial_slices) {
+            s.custom_title = initial.custom_title;
+            s.custom_body = initial.custom_body;
+        }
+    }
+    let mut evidence = Vec::with_capacity(slices.len());
+    let mut uncovered = BTreeSet::new();
+    let mut code = false;
     let mut cumulative: Vec<usize> = Vec::new();
     let mut last_tree_sha = range.base_tree.clone();
 
@@ -344,19 +313,60 @@ pub fn converge_and_verify(req: ConvergeRequest<'_>) -> Result<ConvergenceReport
         );
         let tree_sha = write_prefix_tree(repo, &range.base_tree, &state)?;
         slice.tree_sha = Some(tree_sha.clone());
-        slice.verified = oracles_actually_verified;
+        for path in &slice.files {
+            if crate::analysis::ast::Language::from_path(path)
+                != crate::analysis::ast::Language::Other
+            {
+                code = true;
+                if !crate::oracle::covers(oracles, path) {
+                    uncovered.insert(path.clone());
+                }
+            }
+        }
+        let (result, coverage, execution) = if oracles.is_empty() {
+            (
+                "static",
+                if code { "none" } else { "not_required" },
+                "skipped",
+            )
+        } else {
+            let accepted = session.accepted.get(&tree_sha).ok_or_else(|| {
+                DiffSliceError::Oracle(format!("Missing verification for slice #{}", slice.index))
+            })?;
+            let execution = if accepted.reused { "reused" } else { "fresh" };
+            if !uncovered.is_empty() {
+                ("partial", "partial", execution)
+            } else if accepted.has_errors {
+                ("baseline", "full", execution)
+            } else {
+                ("clean", "full", execution)
+            }
+        };
+        slice.verified = result == "clean";
+        evidence.push(SliceEvidence {
+            index: slice.index,
+            tree_sha: tree_sha.clone(),
+            result: result.into(),
+            coverage: coverage.into(),
+            execution: execution.into(),
+            checks: oracles_used.clone(),
+            uncovered_paths: uncovered.iter().cloned().collect(),
+        });
         last_tree_sha = tree_sha;
     }
 
     verify_lossless_tree(&last_tree_sha, &range.target_tree)?;
 
     Ok(ConvergenceReport {
+        plan_id: String::new(),
+        metrics: None,
         slices,
         oracles_used,
         notes,
         baseline_preexisting_errors,
-        oracle_runs,
-        oracle_cache_hits,
+        oracle_runs: session.runs,
+        oracle_cache_hits: session.hits,
+        evidence,
         events,
         lossless_verified: true,
         target_tree_sha: range.target_tree.clone(),
@@ -364,195 +374,170 @@ pub fn converge_and_verify(req: ConvergeRequest<'_>) -> Result<ConvergenceReport
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn evaluate_prefix_state(
-    wt: &mut ScratchWorktree,
-    prefix_state: &PrefixState,
-    oracles: &[Box<dyn Oracle>],
-    repo_root: &Path,
-    root_venv: Option<&Path>,
-    pycache_dir: &Path,
-    cargo_target_dir: &Path,
-    cfg: &RuntimeConfig,
-    baseline_counts: &HashMap<String, usize>,
-    baseline_exit_codes: &HashMap<String, i32>,
-    passing_cache: &mut HashSet<(String, ScopedFingerprint)>,
-    oracle_runs: &mut usize,
-    oracle_cache_hits: &mut usize,
-) -> Result<EvalOutcome> {
-    let mut active_indices = Vec::new();
-    let mut fingerprints: Vec<Option<(String, ScopedFingerprint)>> =
-        Vec::with_capacity(oracles.len());
-
-    for (idx, oracle) in oracles.iter().enumerate() {
-        let name = oracle.name();
-        if let Some(scope) = oracle.scope() {
-            let fp = scoped_state_fingerprint(prefix_state, scope);
-            if passing_cache.contains(&(name.clone(), fp.clone())) {
-                *oracle_cache_hits += 1;
-                fingerprints.push(None);
-                continue;
-            }
-            fingerprints.push(Some((name, fp)));
-        } else {
-            fingerprints.push(None);
-        }
-        active_indices.push(idx);
-    }
-
-    if active_indices.is_empty() {
-        return Ok(EvalOutcome {
-            new_diags: Vec::new(),
-            opaque_failure: false,
-            sample_failure_msg: None,
-        });
-    }
-
-    wt.materialize(prefix_state)?;
-
-    let ctx = OracleContext {
-        worktree_root: &wt.path,
-        repo_root,
-        root_venv,
-        pycache_dir,
-        cargo_target_dir,
-        timeout_secs: cfg.oracle_timeout_secs,
-    };
-
-    let outcomes = run_oracles_batch(oracles, &active_indices, &ctx, cfg.jobs)?;
-    *oracle_runs += outcomes.len();
-
-    let mut new_diags: Vec<Diagnostic> = Vec::new();
-    let mut opaque_failure = false;
-    let mut sample_failure_msg: Option<String> = None;
-
-    for (oracle_idx, outcome) in active_indices.into_iter().zip(outcomes) {
-        let mut seen_this_run: HashMap<String, usize> = HashMap::new();
-        let mut added_here = 0usize;
-        let mut total_errors_here = 0usize;
-
-        for diag in outcome.diagnostics {
-            if diag.severity != Severity::Error {
-                continue;
-            }
-            total_errors_here += 1;
-            let key = format!("{}::{}", outcome.oracle_name, diag.signature);
-            let seen = seen_this_run.entry(key.clone()).or_insert(0);
-            *seen += 1;
-            let allowed = baseline_counts.get(&key).copied().unwrap_or(0);
-            if *seen > allowed {
-                if sample_failure_msg.is_none() {
-                    sample_failure_msg = Some(diag.raw_line.clone());
-                }
-                new_diags.push(diag);
-                added_here += 1;
-            }
-        }
-
-        let baseline_exit = baseline_exit_codes
-            .get(&outcome.oracle_name)
-            .copied()
-            .unwrap_or(0);
-        let oracle_opaque = outcome.exit_code != 0
-            && (total_errors_here == 0 || (baseline_exit == 0 && added_here == 0));
-
-        if oracle_opaque {
-            opaque_failure = true;
-            if sample_failure_msg.is_none() {
-                sample_failure_msg = Some(
-                    outcome
-                        .raw_output_snippet
-                        .lines()
-                        .find(|l| !l.trim().is_empty())
-                        .unwrap_or("non-zero oracle exit")
-                        .to_string(),
-                );
-            }
-        } else if added_here == 0
-            && let Some(cache_key) = fingerprints[oracle_idx].take()
-        {
-            passing_cache.insert(cache_key);
-        }
-    }
-
-    wt.purge_generated_artifacts();
-
-    Ok(EvalOutcome {
-        new_diags,
-        opaque_failure,
-        sample_failure_msg,
-    })
+/// A session owns one immutable policy, target, set of checks and checkout base.
+/// No outcome from a saved plan or from a different session can enter it.
+struct VerificationSession<'a> {
+    repo: &'a GitRepo,
+    range: &'a ResolvedRange,
+    cfg: &'a RuntimeConfig,
+    oracles: &'a [Box<dyn Oracle>],
+    baseline: HashMap<String, usize>,
+    exits: HashMap<String, i32>,
+    accepted: HashMap<String, Accepted>,
+    runs: usize,
+    hits: usize,
 }
-
-/// Run the selected oracles against the already-materialized worktree, using bounded parallel
-/// worker threads (`std::thread::scope`) when multiple independent oracles are active and `jobs > 1`.
-fn run_oracles_batch(
-    oracles: &[Box<dyn Oracle>],
-    indices: &[usize],
-    ctx: &OracleContext<'_>,
-    jobs: usize,
-) -> Result<Vec<OracleOutcome>> {
-    check_interrupted()?;
-    let concurrency = jobs.max(1);
-    if indices.len() <= 1 || concurrency <= 1 {
-        let mut out = Vec::with_capacity(indices.len());
-        for &idx in indices {
+struct Accepted {
+    has_errors: bool,
+    reused: bool,
+    identity: Option<Vec<String>>,
+}
+impl VerificationSession<'_> {
+    fn run(&mut self, tree: &str) -> Result<Vec<OracleOutcome>> {
+        let mut outcomes = Vec::with_capacity(self.oracles.len());
+        let run = |oracle: &dyn Oracle| {
+            crate::oracle::run_in_isolation(
+                self.repo,
+                &self.range.base_commit,
+                Some(tree),
+                oracle,
+                self.cfg,
+            )
+        };
+        for chunk in self.oracles.chunks(self.cfg.jobs.max(1)) {
             check_interrupted()?;
-            out.push(oracles[idx].run(ctx)?);
+            if let [oracle] = chunk {
+                outcomes.push(run(oracle.as_ref())?);
+                continue;
+            }
+            let batch = std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|o| scope.spawn(|| run(o.as_ref())))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err(DiffSliceError::Oracle(
+                                "oracle worker thread panicked".into(),
+                            ))
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            });
+            for outcome in batch {
+                outcomes.push(outcome?);
+            }
         }
-        return Ok(out);
+        self.runs += outcomes.len();
+        Ok(outcomes)
     }
 
-    let mut out = Vec::with_capacity(indices.len());
-    for chunk in indices.chunks(concurrency) {
-        check_interrupted()?;
-        let chunk_results: Vec<Result<OracleOutcome>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = chunk
-                .iter()
-                .map(|&idx| {
-                    let oracle = &oracles[idx];
-                    scope.spawn(move || oracle.run(ctx))
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join().unwrap_or_else(|_| {
-                        Err(DiffSliceError::Oracle(
-                            "oracle worker thread panicked".to_string(),
-                        ))
-                    })
-                })
-                .collect()
-        });
-        for res in chunk_results {
-            out.push(res?);
+    fn identity(&self) -> Option<Vec<String>> {
+        if !self.cfg.cache
+            || !self.cfg.link_paths.is_empty()
+            || self.repo.root.join("node_modules").exists()
+        {
+            return None;
         }
+        self.oracles.iter().map(|o| o.cache_identity()).collect()
     }
-    Ok(out)
+
+    fn establish_baseline(&mut self) -> Result<usize> {
+        let tree = self.range.target_tree.clone();
+        let identity = self.identity();
+        for outcome in self.run(&tree)? {
+            if outcome.exit_code != 0 && outcome.error_diagnostics().next().is_none() {
+                return Err(DiffSliceError::Oracle(format!(
+                    "Target fails oracle '{}' (exit {}) with no structured error diagnostics. Fix target first or pass --no-verify.",
+                    outcome.oracle_name, outcome.exit_code
+                )));
+            }
+            self.exits
+                .insert(outcome.oracle_name.clone(), outcome.exit_code);
+            self.baseline.extend(count_error_signatures(
+                &outcome.oracle_name,
+                &outcome.diagnostics,
+            ));
+        }
+        let total = self.baseline.values().sum();
+        self.accepted.insert(
+            tree,
+            Accepted {
+                has_errors: total > 0,
+                reused: false,
+                identity,
+            },
+        );
+        Ok(total)
+    }
+
+    fn evaluate(&mut self, tree: &str) -> Result<EvalOutcome> {
+        check_interrupted()?;
+        let mut eval = EvalOutcome::default();
+        let identity = self.identity();
+        if let Some(accepted) = self.accepted.get_mut(tree)
+            && identity.is_some()
+            && accepted.identity == identity
+        {
+            self.hits += self.oracles.len();
+            accepted.reused = true;
+            return Ok(eval);
+        }
+        let mut has_errors = false;
+        for outcome in self.run(tree)? {
+            let mut seen = HashMap::new();
+            let name = &outcome.oracle_name;
+            for diag in outcome
+                .diagnostics
+                .into_iter()
+                .filter(|d| d.severity == Severity::Error)
+            {
+                has_errors = true;
+                let key = format!("{name}::{}", diag.signature);
+                let count = seen.entry(key.clone()).or_insert(0usize);
+                *count += 1;
+                if *count > self.baseline.get(&key).copied().unwrap_or(0) {
+                    eval.sample_failure_msg
+                        .get_or_insert_with(|| format!("{name} reported a new error"));
+                    eval.new_diags.push(diag);
+                }
+            }
+            if outcome.exit_code != 0
+                && (seen.is_empty() || self.exits.get(name) != Some(&outcome.exit_code))
+            {
+                eval.opaque_failure = true;
+                eval.sample_failure_msg.get_or_insert_with(|| {
+                    format!("{name} exited with status {}", outcome.exit_code)
+                });
+            }
+        }
+        if eval.new_diags.is_empty() && !eval.opaque_failure {
+            self.accepted.insert(
+                tree.into(),
+                Accepted {
+                    has_errors,
+                    reused: false,
+                    identity,
+                },
+            );
+        } else {
+            self.accepted.remove(tree);
+        }
+        Ok(eval)
+    }
 }
 
 /// Move 2.5: O(log U) DAG-closed Delta-Debug Bisection over `next_slice`.
 /// Attempts to isolate a strict subset of `next_slice` (closed under intra-`next_slice` DAG
 /// dependencies) that restores compilation of `prefix_units`, avoiding full-slice coalescing.
-#[allow(clippy::too_many_arguments)]
 fn try_bisect_pull_from_next(
-    wt: &mut ScratchWorktree,
+    session: &mut VerificationSession<'_>,
     prefix_units: &[usize],
     next_slice: &[usize],
     file_diffs: &[FileDiff],
     dag: &DependencyGraph,
-    oracles: &[Box<dyn Oracle>],
-    repo_root: &Path,
-    root_venv: Option<&Path>,
-    pycache_dir: &Path,
-    cargo_target_dir: &Path,
-    cfg: &RuntimeConfig,
-    baseline_counts: &HashMap<String, usize>,
-    baseline_exit_codes: &HashMap<String, i32>,
-    passing_cache: &mut HashSet<(String, ScopedFingerprint)>,
-    oracle_runs: &mut usize,
-    oracle_cache_hits: &mut usize,
 ) -> Result<Option<(BTreeSet<usize>, usize)>> {
     let blocks = topo_scc_blocks_for_subset(next_slice, dag);
     if blocks.len() < 2 {
@@ -576,24 +561,7 @@ fn try_bisect_pull_from_next(
 
         if !left_closure.is_empty() && left_closure.len() < total_units {
             probes += 1;
-            if probe_subset_passes(
-                wt,
-                prefix_units,
-                &left_closure,
-                file_diffs,
-                dag,
-                oracles,
-                repo_root,
-                root_venv,
-                pycache_dir,
-                cargo_target_dir,
-                cfg,
-                baseline_counts,
-                baseline_exit_codes,
-                passing_cache,
-                oracle_runs,
-                oracle_cache_hits,
-            )? {
+            if probe_subset_passes(session, prefix_units, &left_closure, file_diffs, dag)? {
                 best_subset = Some(left_closure);
                 active_blocks = left_blocks;
                 narrowed = true;
@@ -609,24 +577,7 @@ fn try_bisect_pull_from_next(
                     .is_none_or(|b| right_closure.len() < b.len())
             {
                 probes += 1;
-                if probe_subset_passes(
-                    wt,
-                    prefix_units,
-                    &right_closure,
-                    file_diffs,
-                    dag,
-                    oracles,
-                    repo_root,
-                    root_venv,
-                    pycache_dir,
-                    cargo_target_dir,
-                    cfg,
-                    baseline_counts,
-                    baseline_exit_codes,
-                    passing_cache,
-                    oracle_runs,
-                    oracle_cache_hits,
-                )? {
+                if probe_subset_passes(session, prefix_units, &right_closure, file_diffs, dag)? {
                     best_subset = Some(right_closure);
                     active_blocks = right_blocks;
                     narrowed = true;
@@ -644,24 +595,12 @@ fn try_bisect_pull_from_next(
         .map(|s| (s, probes)))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn probe_subset_passes(
-    wt: &mut ScratchWorktree,
+    session: &mut VerificationSession<'_>,
     prefix_units: &[usize],
     extra: &BTreeSet<usize>,
     file_diffs: &[FileDiff],
     dag: &DependencyGraph,
-    oracles: &[Box<dyn Oracle>],
-    repo_root: &Path,
-    root_venv: Option<&Path>,
-    pycache_dir: &Path,
-    cargo_target_dir: &Path,
-    cfg: &RuntimeConfig,
-    baseline_counts: &HashMap<String, usize>,
-    baseline_exit_codes: &HashMap<String, i32>,
-    passing_cache: &mut HashSet<(String, ScopedFingerprint)>,
-    oracle_runs: &mut usize,
-    oracle_cache_hits: &mut usize,
 ) -> Result<bool> {
     let mut combined = Vec::with_capacity(prefix_units.len() + extra.len());
     combined.extend_from_slice(prefix_units);
@@ -673,21 +612,8 @@ fn probe_subset_passes(
         &dag.old_analyses,
         &combined,
     );
-    let eval = evaluate_prefix_state(
-        wt,
-        &state,
-        oracles,
-        repo_root,
-        root_venv,
-        pycache_dir,
-        cargo_target_dir,
-        cfg,
-        baseline_counts,
-        baseline_exit_codes,
-        passing_cache,
-        oracle_runs,
-        oracle_cache_hits,
-    )?;
+    let tree = write_prefix_tree(session.repo, &session.range.base_tree, &state)?;
+    let eval = session.evaluate(&tree)?;
     Ok(eval.new_diags.is_empty() && !eval.opaque_failure)
 }
 
@@ -747,63 +673,6 @@ fn dag_closure_in_subset(
     closed
 }
 
-/// Deterministic content fingerprint of `state` restricted to files matching `scope`.
-fn scoped_state_fingerprint(state: &PrefixState, scope: &OracleScope) -> ScopedFingerprint {
-    let mut out = Vec::new();
-    for (path, snap) in &state.files {
-        if !scope.matches_path(path) {
-            continue;
-        }
-        match snap {
-            FileSnapshot::Deleted => out.push((path.clone(), 0u8, 0u64, 0u64, 0usize)),
-            FileSnapshot::Gitlink { commit_sha } => {
-                let b = commit_sha.as_bytes();
-                out.push((path.clone(), 1u8, fnv1a_64(b), djb2_64(b), b.len()));
-            }
-            FileSnapshot::Present { mode, bytes } => {
-                let h1 = fnv1a_64_pair(mode.as_bytes(), bytes);
-                let h2 = djb2_64_pair(mode.as_bytes(), bytes);
-                out.push((path.clone(), 2u8, h1, h2, bytes.len()));
-            }
-        }
-    }
-    out
-}
-
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
-}
-
-fn fnv1a_64_pair(a: &[u8], b: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &x in a.iter().chain([0xffu8].iter()).chain(b.iter()) {
-        h ^= u64::from(x);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
-}
-
-fn djb2_64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 5381;
-    for &b in bytes {
-        h = h.wrapping_mul(33).wrapping_add(u64::from(b));
-    }
-    h
-}
-
-fn djb2_64_pair(a: &[u8], b: &[u8]) -> u64 {
-    let mut h: u64 = 5381;
-    for &x in a.iter().chain([0xffu8].iter()).chain(b.iter()) {
-        h = h.wrapping_mul(33).wrapping_add(u64::from(x));
-    }
-    h
-}
-
 /// Move 1: Pull a missing symbol/module provider (plus its transitive dependencies in slices > k)
 /// earlier into slice `k`. Uses deterministic `BTreeSet` ordering and NEVER performs loose
 /// substring path matching on property names like `"id"`.
@@ -819,7 +688,6 @@ fn try_pull_provider(
     }
 
     let mut target_providers: Vec<usize> = Vec::new();
-    let mut matched_label = String::new();
 
     for diag in new_diags {
         let Some(sym) = &diag.missing_symbol else {
@@ -838,7 +706,6 @@ fn try_pull_provider(
         }
 
         if !matches.is_empty() && matches.len() <= 3 {
-            matched_label = sym.clone();
             target_providers = matches;
             break;
         }
@@ -876,7 +743,7 @@ fn try_pull_provider(
     Some((
         next_slices,
         format!(
-            "pulled {} provider unit(s) for `{matched_label}` into slice #{}",
+            "pulled {} provider unit(s) into slice #{}",
             to_pull.len(),
             k + 1
         ),

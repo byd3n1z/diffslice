@@ -1,15 +1,12 @@
-use std::collections::{BTreeSet, HashMap};
-
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
-use crate::analysis::ast::Language;
 use crate::config::RuntimeConfig;
-use crate::emit::{EmitMode, UndoManifest, save_undo_manifest};
 use crate::error::{DiffSliceError, Result};
-use crate::git::diff::extract_file_diffs;
-use crate::git::worktree::{ScratchWorktree, check_interrupted};
+use crate::git::worktree::check_interrupted;
 use crate::git::{GitRepo, RefUpdate};
-use crate::oracle::{OracleContext, Severity, count_error_signatures, select_oracles};
+use crate::oracle::{count_error_signatures, run_on_commit, select_stack_oracles};
+use crate::stack::{self, StackState};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RestackLayerOutcome {
@@ -29,6 +26,8 @@ pub struct RestackResult {
     pub verified: bool,
     pub oracles_used: Vec<String>,
     pub layers: Vec<RestackLayerOutcome>,
+    pub signing_requested: bool,
+    pub baseline_commit: String,
 }
 
 pub struct RestackOptions<'a> {
@@ -40,53 +39,150 @@ pub struct RestackOptions<'a> {
     pub cfg: &'a RuntimeConfig,
 }
 
-/// Discover ordered stack branch names from explicit args, `.git/diffslice/last-apply.json`,
-/// or lexicographically sorted `<prefix>/*` branches (`01-...`, `02-...`, ...).
-pub fn discover_stack_branches(
+/// Validate the *stored* boundary of every layer. An amended tip is accepted
+/// only for restack and only when it still has the one recorded parent.
+pub(crate) fn observed_tips(
     repo: &GitRepo,
-    prefix: Option<&str>,
-    explicit_layers: &[String],
+    state: &StackState,
+    allow_amends: bool,
 ) -> Result<Vec<String>> {
-    if !explicit_layers.is_empty() {
-        return Ok(explicit_layers.to_vec());
+    if state.layers.is_empty() {
+        return Err(DiffSliceError::Config("the stack has no layers".into()));
     }
-
-    let clean_prefix = prefix.map(|p| p.trim_end_matches('/'));
-    let manifest_path = repo.git_dir.join("diffslice").join("last-apply.json");
-    if manifest_path.is_file()
-        && let Ok(raw) = std::fs::read_to_string(&manifest_path)
-        && let Ok(manifest) = serde_json::from_str::<UndoManifest>(&raw)
-    {
-        let mut from_manifest = Vec::new();
-        for u in &manifest.updates {
-            if u.new_sha.is_none() {
-                continue;
-            }
-            let Some(short) = u.full_ref.strip_prefix("refs/heads/") else {
-                continue;
-            };
-            let prefix_ok =
-                clean_prefix.is_none_or(|p| short.starts_with(&format!("{p}/")) || short == p);
-            if prefix_ok && repo.ref_sha(&u.full_ref).is_some() {
-                from_manifest.push(short.to_string());
-            }
+    if !repo.is_oid(&state.base_commit) {
+        return Err(DiffSliceError::Git("invalid recorded stack base".into()));
+    }
+    let checked_out = repo.checked_out_branches()?;
+    let mut tips = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    let mut prev = &state.base_commit;
+    for layer in &state.layers {
+        let name = &layer.branch;
+        repo.validate_branch_name(name)?;
+        if !names.insert(name) || !repo.is_oid(&layer.tip) || !repo.is_oid(&layer.tree) {
+            return Err(DiffSliceError::Git(format!(
+                "invalid or duplicate recorded layer `{name}`"
+            )));
         }
-        if !from_manifest.is_empty() {
-            return Ok(from_manifest);
+        if checked_out.contains(name) {
+            return Err(DiffSliceError::Git(format!(
+                "stack branch `{name}` is checked out. Switch to a detached HEAD in the corresponding worktree first"
+            )));
         }
+        let tip = repo.rev_parse(&format!("refs/heads/{name}"))?;
+        let recorded = repo.git_readonly_text(&["show", "-s", "--format=%T %P", &layer.tip])?;
+        if recorded.trim() != format!("{} {}", layer.tree, layer.parent) {
+            return Err(DiffSliceError::Git(format!(
+                "recorded parent or tree does not match layer `{name}`"
+            )));
+        }
+        let parents = if tip == layer.tip {
+            layer.parent.clone()
+        } else {
+            repo.git_readonly_text(&["show", "-s", "--format=%P", &tip])?
+        };
+        if &layer.parent != prev || parents.trim() != prev || !seen.insert(tip.clone()) {
+            return Err(DiffSliceError::Git(format!(
+                "invalid stack boundary at `{name}`: expected one unique commit with parent {prev}, got {tip} with parents [{}]. Check stack status before rewriting",
+                parents.trim()
+            )));
+        }
+        if !allow_amends && tip != layer.tip {
+            return Err(DiffSliceError::Git(format!(
+                "branch `{name}` moved since the stack was recorded. Review stack status and restack before absorbing"
+            )));
+        }
+        tips.push(tip);
+        prev = &layer.tip;
     }
-
-    let pref = clean_prefix.unwrap_or("slice");
-    let mut branches = repo.list_branches_with_prefix(pref)?;
-    branches.sort();
-    if branches.is_empty() {
-        return Err(DiffSliceError::Git(format!(
-            "no stack branches found under `{pref}/*` (pass `--prefix <PREFIX>` or explicit branch names)"
-        )));
-    }
-    Ok(branches)
+    Ok(tips)
 }
 
+/// Create only the replacement commit, preserving raw message bytes (including
+/// trailers) and original author + date. Signatures cannot be copied across
+/// rebases. A dry run never invokes signing software.
+pub(crate) fn rewrite_commit(
+    repo: &GitRepo,
+    original: &str,
+    tree: &str,
+    parent: &str,
+    sign: bool,
+) -> Result<String> {
+    let raw = repo.git_readonly_bytes(&["cat-file", "commit", original])?;
+    let malformed = || DiffSliceError::Git(format!("cannot preserve author of commit {original}"));
+    let end = raw
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .ok_or_else(malformed)?;
+    let author = raw[..end]
+        .split(|b| *b == b'\n')
+        .find_map(|l| l.strip_prefix(b"author "))
+        .ok_or_else(malformed)?;
+    let author = std::str::from_utf8(author).map_err(|_| malformed())?;
+    let (ident, date) = author.rsplit_once("> ").ok_or_else(malformed)?;
+    let (name, email) = ident.rsplit_once(" <").ok_or_else(malformed)?;
+    let mut vars = vec![
+        ("GIT_AUTHOR_NAME", name),
+        ("GIT_AUTHOR_EMAIL", email),
+        ("GIT_AUTHOR_DATE", date),
+    ];
+    if std::env::var_os("GIT_COMMITTER_NAME").is_none()
+        && repo.git_config_value("user.name").is_none()
+    {
+        vars.push(("GIT_COMMITTER_NAME", "DiffSlice"));
+    }
+    if std::env::var_os("GIT_COMMITTER_EMAIL").is_none()
+        && repo.git_config_value("user.email").is_none()
+    {
+        vars.push(("GIT_COMMITTER_EMAIL", "diffslice@local"));
+    }
+    let mut args = vec!["commit-tree", tree, "-p", parent];
+    let signing;
+    if sign {
+        signing = format!(
+            "-S{}",
+            repo.git_config_value("user.signingkey").unwrap_or_default()
+        );
+        args.push(&signing);
+    }
+    let out = repo.git_with_env_and_stdin(&args, &vars, &raw[end + 2..])?;
+    Ok(String::from_utf8_lossy(&out).trim().to_owned())
+}
+
+pub(crate) fn record_rewrite(
+    repo: &GitRepo,
+    state: &StackState,
+    operation: &str,
+    base: &str,
+    layers: &[RestackLayerOutcome],
+    dry_run: bool,
+) -> Result<()> {
+    let tips = layers
+        .iter()
+        .map(|l| (l.branch.clone(), l.new_commit.clone()))
+        .collect::<Vec<_>>();
+    let updates = layers
+        .iter()
+        .filter(|l| l.new_commit != l.old_commit)
+        .map(|l| RefUpdate {
+            full_ref: format!("refs/heads/{}", l.branch),
+            old_sha: Some(l.old_commit.clone()),
+            new_sha: Some(l.new_commit.clone()),
+        })
+        .collect::<Vec<_>>();
+    check_interrupted()?;
+    if updates.is_empty()
+        && state
+            .layers
+            .iter()
+            .zip(layers)
+            .all(|(a, b)| a.tip == b.new_commit)
+    {
+        return Ok(());
+    }
+    stack::rewrite(repo, state, operation, base, &tips, &updates, dry_run)
+}
 /// Replay a tree delta `(old_parent -> old_commit)` onto `new_parent` purely inside Git's object
 /// database via `git merge-tree --write-tree --merge-base=<old_parent> <new_parent> <old_commit>`,
 /// leaving the user's working tree and index completely untouched.
@@ -127,7 +223,7 @@ pub fn replay_tree_via_merge_tree(
         .unwrap_or("")
         .trim()
         .to_string();
-    if tree_sha.len() != 40 {
+    if !repo.is_oid(&tree_sha) {
         return Err(DiffSliceError::Git(format!(
             "unexpected tree SHA from `git merge-tree` for `{label}`: `{tree_sha}`"
         )));
@@ -135,225 +231,131 @@ pub fn replay_tree_via_merge_tree(
     Ok(tree_sha)
 }
 
-/// Rebase all layers of an existing stack onto `--onto` (or onto an edited lower layer),
-/// optionally verify every rebased layer with compiler oracles in an isolated scratch worktree,
-/// and update all refs atomically with `diffslice undo` support.
+/// Rebase one commit per layer. Validate and verify the complete chain before publishing any refs.
 pub fn run_restack(repo: &GitRepo, opts: RestackOptions<'_>) -> Result<RestackResult> {
-    let branches = discover_stack_branches(repo, opts.prefix, opts.explicit_layers)?;
-    let checked_out = repo.checked_out_branches()?;
-
-    if !opts.dry_run {
-        for b in &branches {
-            if checked_out.contains(b) {
-                return Err(DiffSliceError::Git(format!(
-                    "refusing to restack branch `{b}` because it is currently checked out; switch to another branch first"
-                )));
-            }
-        }
-    }
-
-    let mut old_commits = Vec::with_capacity(branches.len());
-    let mut old_parents = Vec::with_capacity(branches.len());
-    let mut messages = Vec::with_capacity(branches.len());
-
-    for b in &branches {
-        let sha = repo.rev_parse(&format!("refs/heads/{b}"))?;
-        let parent = repo.rev_parse(&format!("{sha}^"))?;
-        let msg = repo.git_readonly_text(&["log", "-1", "--format=%B", &sha])?;
-        old_commits.push(sha);
-        old_parents.push(parent);
-        messages.push(msg);
-    }
-
+    let state = stack::discover(repo, opts.prefix, opts.explicit_layers)?;
+    let tips = observed_tips(repo, &state, true)?;
     let base_commit = match opts.onto {
-        Some(r) => repo.rev_parse(r)?,
-        None => old_parents[0].clone(),
+        Some(r) => repo.rev_parse(&format!("{r}^{{commit}}"))?,
+        None => state.base_commit.clone(),
     };
-
-    let mut cur_parent = base_commit.clone();
-    let mut planned_layers = Vec::with_capacity(branches.len());
-    let mut ref_updates = Vec::with_capacity(branches.len());
-
-    for i in 0..branches.len() {
-        let branch = &branches[i];
-        let old_sha = &old_commits[i];
-        let old_parent = &old_parents[i];
-
-        let (new_sha, tree_sha, status) = if *old_parent == cur_parent {
-            let tree = repo.rev_parse(&format!("{old_sha}^{{tree}}"))?;
-            (old_sha.clone(), tree, "up_to_date".to_string())
+    if tips.contains(&base_commit) || state.layers.iter().any(|l| l.tip == base_commit) {
+        return Err(DiffSliceError::Config(
+            "cannot restack onto a member of the same stack".into(),
+        ));
+    }
+    let signing_requested = opts
+        .gpg_sign
+        .unwrap_or_else(|| repo.git_config_bool("commit.gpgsign").unwrap_or(false));
+    let mut parent = base_commit.clone();
+    let mut layers = Vec::with_capacity(state.layers.len());
+    for (i, (layer, old)) in state.layers.iter().zip(&tips).enumerate() {
+        check_interrupted()?;
+        let tree_sha =
+            replay_tree_via_merge_tree(repo, &layer.parent, &parent, old, &layer.branch)?;
+        let (new_commit, status) = if layer.parent == parent {
+            (
+                old.clone(),
+                if old != &layer.tip {
+                    "amended"
+                } else {
+                    "up_to_date"
+                },
+            )
         } else {
-            let tree = replay_tree_via_merge_tree(repo, old_parent, &cur_parent, old_sha, branch)?;
-            let commit = repo.commit_tree(&tree, &cur_parent, &messages[i], opts.gpg_sign)?;
-            (commit, tree, "rebased".to_string())
+            (
+                rewrite_commit(
+                    repo,
+                    old,
+                    &tree_sha,
+                    &parent,
+                    signing_requested && !opts.dry_run,
+                )?,
+                "rebased",
+            )
         };
-
-        if new_sha != *old_sha {
-            ref_updates.push(RefUpdate {
-                full_ref: format!("refs/heads/{branch}"),
-                new_sha: Some(new_sha.clone()),
-                old_sha: Some(old_sha.clone()),
-            });
-        }
-
-        planned_layers.push(RestackLayerOutcome {
+        parent = new_commit.clone();
+        layers.push(RestackLayerOutcome {
             index: i + 1,
-            branch: branch.clone(),
-            old_commit: old_sha.clone(),
-            new_commit: new_sha.clone(),
+            branch: layer.branch.clone(),
+            old_commit: old.clone(),
+            new_commit,
             tree_sha,
-            status,
+            status: status.into(),
             verified: false,
         });
-        cur_parent = new_sha;
     }
-
-    // Optional compiler-oracle verification across every rebased layer BEFORE mutating refs.
-    let mut oracles_used = Vec::new();
-    let mut all_verified = false;
-    if !opts.cfg.no_verify && !planned_layers.is_empty() {
-        let base_tree = repo.rev_parse(&format!("{base_commit}^{{tree}}"))?;
-        let top_tree = planned_layers.last().unwrap().tree_sha.clone();
-        if base_tree != top_tree {
-            let diffs = extract_file_diffs(repo, &base_tree, &top_tree)?;
-            let changed_paths: Vec<String> = diffs.iter().map(|d| d.path.clone()).collect();
-            let mut langs = BTreeSet::new();
-            for d in &diffs {
-                let l = Language::from_path(&d.path);
-                if l != Language::Other {
-                    langs.insert(l);
-                }
-            }
-            let (oracles, _) = select_oracles(&repo.root, &langs, &changed_paths, opts.cfg);
-            if !oracles.is_empty() {
-                oracles_used = oracles.iter().map(|o| o.name()).collect();
-                verify_rebased_commits(repo, &planned_layers, &oracles, opts.cfg)?;
-                all_verified = true;
-                for l in &mut planned_layers {
-                    l.verified = true;
-                }
-            }
-        }
-    }
-
-    if !opts.dry_run && !ref_updates.is_empty() {
-        repo.apply_ref_updates_atomic(&ref_updates, "diffslice: restack")?;
-        save_undo_manifest(repo, EmitMode::GitStack, &ref_updates)?;
-    }
-
+    let baseline_commit = state
+        .layers
+        .last()
+        .expect("validated nonempty stack")
+        .tip
+        .clone();
+    let (oracles_used, verified) =
+        verify_rebased_commits(repo, &base_commit, &baseline_commit, &mut layers, opts.cfg)?;
+    record_rewrite(repo, &state, "restack", &base_commit, &layers, opts.dry_run)?;
     Ok(RestackResult {
         base_commit,
         dry_run: opts.dry_run,
-        verified: all_verified,
+        verified,
         oracles_used,
-        layers: planned_layers,
+        layers,
+        signing_requested,
+        baseline_commit,
     })
 }
 
+/// Use the pre-operation stack as the comparison point. A new failure on the
+/// *new* top must never grant itself a baseline exception.
 pub(crate) fn verify_rebased_commits(
     repo: &GitRepo,
-    layers: &[RestackLayerOutcome],
-    oracles: &[Box<dyn crate::oracle::Oracle>],
+    base: &str,
+    baseline: &str,
+    layers: &mut [RestackLayerOutcome],
     cfg: &RuntimeConfig,
-) -> Result<()> {
-    let top_commit = &layers.last().unwrap().new_commit;
-    let wt = ScratchWorktree::create(repo, top_commit, &cfg.link_paths)?;
-    let root_venv = wt.root_venv_dir();
-    let pycache_dir = wt.pycache_dir().to_path_buf();
-    let cargo_target_dir = repo.git_dir.join("diffslice").join("cargo-target");
-
-    let mut baseline_counts: HashMap<String, usize> = HashMap::new();
-    let mut baseline_exit_codes: HashMap<String, i32> = HashMap::new();
-
-    for oracle in oracles {
+) -> Result<(Vec<String>, bool)> {
+    if cfg.no_verify {
+        return Ok((vec![], false));
+    }
+    let commits = layers
+        .iter()
+        .map(|l| l.new_commit.clone())
+        .collect::<Vec<_>>();
+    let (oracles, _) = select_stack_oracles(repo, base, &commits, cfg)?;
+    for layer in layers.iter_mut() {
+        layer.verified = !oracles.is_empty();
+    }
+    for oracle in &oracles {
         check_interrupted()?;
-        let ctx = OracleContext {
-            worktree_root: &wt.path,
-            repo_root: &repo.root,
-            root_venv: root_venv.as_deref(),
-            pycache_dir: &pycache_dir,
-            cargo_target_dir: &cargo_target_dir,
-            timeout_secs: cfg.oracle_timeout_secs,
-        };
-        let outcome = oracle.run(&ctx)?;
-        let err_count = outcome.error_diagnostics().count();
-        if outcome.exit_code != 0 && err_count == 0 {
-            let _ = wt.cleanup();
+        let previous = run_on_commit(repo, baseline, oracle.as_ref(), cfg)?;
+        let counts = count_error_signatures(&previous.oracle_name, &previous.diagnostics);
+        if previous.exit_code != 0 && counts.is_empty() {
             return Err(DiffSliceError::Oracle(format!(
-                "Rebased top layer fails oracle `{}` (exit {}):\n{}",
-                outcome.oracle_name, outcome.exit_code, outcome.raw_output_snippet
+                "previous stack top {baseline} failed {} without comparable diagnostics (exit {})",
+                previous.oracle_name, previous.exit_code
             )));
         }
-        baseline_exit_codes.insert(outcome.oracle_name.clone(), outcome.exit_code);
-        for (sig, cnt) in count_error_signatures(&outcome.oracle_name, &outcome.diagnostics) {
-            *baseline_counts.entry(sig).or_insert(0) += cnt;
-        }
-    }
-    wt.purge_generated_artifacts();
-
-    for layer in layers {
-        check_interrupted()?;
-        let out = std::process::Command::new("git")
-            .current_dir(&wt.path)
-            .args(["checkout", "--force", "--detach", &layer.new_commit])
-            .output()
-            .map_err(|e| DiffSliceError::Git(format!("scratch checkout failed: {e}")))?;
-        if !out.status.success() {
-            let _ = wt.cleanup();
-            return Err(DiffSliceError::Git(
-                String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            ));
-        }
-
-        for oracle in oracles {
+        for l in layers.iter_mut() {
             check_interrupted()?;
-            let ctx = OracleContext {
-                worktree_root: &wt.path,
-                repo_root: &repo.root,
-                root_venv: root_venv.as_deref(),
-                pycache_dir: &pycache_dir,
-                cargo_target_dir: &cargo_target_dir,
-                timeout_secs: cfg.oracle_timeout_secs,
-            };
-            let outcome = oracle.run(&ctx)?;
-            let mut seen: HashMap<String, usize> = HashMap::new();
-            let mut added = 0usize;
-            let mut total_errs = 0usize;
-            let mut sample = None;
-            for d in outcome.diagnostics {
-                if d.severity != Severity::Error {
-                    continue;
-                }
-                total_errs += 1;
-                let key = format!("{}::{}", outcome.oracle_name, d.signature);
-                let c = seen.entry(key.clone()).or_insert(0);
-                *c += 1;
-                if *c > baseline_counts.get(&key).copied().unwrap_or(0) {
-                    added += 1;
-                    if sample.is_none() {
-                        sample = Some(d.raw_line);
-                    }
-                }
-            }
-            let base_exit = baseline_exit_codes
-                .get(&outcome.oracle_name)
-                .copied()
-                .unwrap_or(0);
-            let opaque =
-                outcome.exit_code != 0 && (total_errs == 0 || (base_exit == 0 && added == 0));
-            if added > 0 || opaque {
-                let _ = wt.cleanup();
+            let result = run_on_commit(repo, &l.new_commit, oracle.as_ref(), cfg)?;
+            let errors = count_error_signatures(&result.oracle_name, &result.diagnostics);
+            let opaque = result.exit_code != 0
+                && (errors.is_empty() || result.exit_code != previous.exit_code);
+            if opaque
+                || errors
+                    .iter()
+                    .any(|(sig, n)| *n > counts.get(sig).copied().unwrap_or(0))
+            {
                 return Err(DiffSliceError::Oracle(format!(
-                    "restacked layer `{}` failed oracle `{}` (no refs were modified): {}",
-                    layer.branch,
-                    outcome.oracle_name,
-                    sample.unwrap_or(outcome.raw_output_snippet)
+                    "rewritten layer `{}` failed {} relative to prior stack top {baseline} (exit {}, no refs were modified)",
+                    l.branch, result.oracle_name, result.exit_code
                 )));
             }
+            l.verified &= result.exit_code == 0 && errors.is_empty();
         }
-        wt.purge_generated_artifacts();
     }
-
-    wt.cleanup()?;
-    Ok(())
+    Ok((
+        oracles.iter().map(|o| o.name()).collect(),
+        layers.iter().all(|l| l.verified),
+    ))
 }

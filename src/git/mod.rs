@@ -20,7 +20,16 @@ pub struct ResolvedRange {
     pub base_commit: String,
     pub base_tree: String,
     pub target_commit: Option<String>,
+    /// Snapshot before --exclude. All subsequent synthesis uses target_tree.
+    #[serde(default)]
+    pub raw_target_tree: String,
     pub target_tree: String,
+    #[serde(default)]
+    pub object_format: String,
+    #[serde(default)]
+    pub excludes: Vec<String>,
+    #[serde(default)]
+    pub excluded_paths: Vec<String>,
     pub base_label: String,
     pub target_label: String,
     pub is_uncommitted: bool,
@@ -57,25 +66,59 @@ pub struct GitRepo {
     pub root: PathBuf,
     pub git_dir: PathBuf,
     pub batch: Arc<GitBatchSession>,
+    pub object_format: String,
 }
 
 impl GitRepo {
     pub fn discover(start: &Path) -> Result<Self> {
-        let root_str = run_git_text(start, &["rev-parse", "--show-toplevel"])?;
-        let root = PathBuf::from(root_str.trim());
-        let git_dir_raw = run_git_text(&root, &["rev-parse", "--git-dir"])?;
-        let git_dir_path = PathBuf::from(git_dir_raw.trim());
-        let git_dir = if git_dir_path.is_absolute() {
-            git_dir_path
-        } else {
-            root.join(git_dir_path)
+        // Resolve both absolute paths from the same starting directory, including
+        // linked worktrees. Reject ambiguous lines instead of trimming path bytes.
+        let metadata = run_git_text(
+            start,
+            &[
+                "rev-parse",
+                "--show-toplevel",
+                "--absolute-git-dir",
+                "--show-object-format",
+            ],
+        )?;
+        let mut lines = metadata.lines();
+        let (Some(top), Some(dir), Some(format), None) =
+            (lines.next(), lines.next(), lines.next(), lines.next())
+        else {
+            return Err(DiffSliceError::Git(
+                "ambiguous repository paths or missing object format".into(),
+            ));
         };
+        let root = PathBuf::from(top);
+        let git_dir = PathBuf::from(dir);
+        if !matches!(format, "sha1" | "sha256") {
+            return Err(DiffSliceError::Git(format!(
+                "unsupported Git object format: {format}"
+            )));
+        }
         let batch = Arc::new(GitBatchSession::new(root.clone()));
         Ok(Self {
             root,
             git_dir,
             batch,
+            object_format: format.to_string(),
         })
+    }
+
+    pub fn null_oid(&self) -> &'static str {
+        if self.object_format == "sha256" {
+            "0000000000000000000000000000000000000000000000000000000000000000"
+        } else {
+            "0000000000000000000000000000000000000000"
+        }
+    }
+
+    /// Exactly one full object name in the storage format of this repository.
+    pub fn is_oid(&self, oid: &str) -> bool {
+        oid.len() == self.null_oid().len()
+            && oid != self.null_oid()
+            && oid.bytes().all(|b| b.is_ascii_hexdigit())
     }
 
     /// Read a Git object (`blob` or `tree`) via the persistent `git cat-file --batch` pipe.
@@ -191,21 +234,27 @@ impl GitRepo {
 
     pub fn rev_parse(&self, rev: &str) -> Result<String> {
         Ok(self
-            .git_readonly_text(&["rev-parse", "--verify", rev])?
+            .git_readonly_text(&["rev-parse", "--verify", "--end-of-options", rev])?
             .trim()
             .to_string())
     }
 
     pub fn ref_sha(&self, full_ref: &str) -> Option<String> {
-        self.git_readonly(&["rev-parse", "--verify", "--quiet", full_ref])
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty())
+        self.git_readonly(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            full_ref,
+        ])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
     }
 
     pub fn rev_exists(&self, rev: &str) -> bool {
-        self.git_readonly(&["rev-parse", "--verify", "--quiet", rev])
+        self.git_readonly(&["rev-parse", "--verify", "--quiet", "--end-of-options", rev])
             .map(|o| o.status.success())
             .unwrap_or(false)
     }
@@ -326,7 +375,7 @@ impl GitRepo {
     }
 
     fn compute_merge_base(&self, base_ref: &str, head_ref: &str) -> Result<String> {
-        let out = self.git_readonly(&["merge-base", base_ref, head_ref])?;
+        let out = self.git_readonly(&["merge-base", "--", base_ref, head_ref])?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             return Err(DiffSliceError::Git(format!(
@@ -345,233 +394,237 @@ impl GitRepo {
             ));
         }
 
-        let dirty = self.is_dirty()?;
-
-        if opts.staged {
-            let base_label = extract_left_ref(opts.range).unwrap_or_else(|| "HEAD".to_string());
-            let base_commit = if base_label == "HEAD" {
-                self.rev_parse("HEAD")?
-            } else {
-                self.compute_merge_base(&base_label, "HEAD")?
-            };
-            let base_tree = self.rev_parse(&format!("{base_commit}^{{tree}}"))?;
-            let target_tree = self.snapshot_staged_tree(&base_tree, opts.excludes)?;
-            return Ok(ResolvedRange {
-                base_commit,
-                base_tree,
-                target_commit: None,
-                target_tree,
-                base_label,
-                target_label: "INDEX".to_string(),
-                is_uncommitted: false,
-                is_staged: true,
-                dirty_warning: None,
-                untracked_included: Vec::new(),
-            });
-        }
-
-        if opts.uncommitted {
-            let base_label = extract_left_ref(opts.range).unwrap_or_else(|| "HEAD".to_string());
-            // Always use `merge-base <base> HEAD` when `<base>` != `HEAD` so diverged commits on
-            // `main` are NEVER silently reverted by a working-tree snapshot!
-            let base_commit = if base_label == "HEAD" {
-                self.rev_parse("HEAD")?
-            } else {
-                self.compute_merge_base(&base_label, "HEAD")?
-            };
-            let base_tree = self.rev_parse(&format!("{base_commit}^{{tree}}"))?;
-            let (target_tree, untracked_included) =
-                self.snapshot_working_tree(&base_tree, opts.no_untracked, opts.excludes)?;
-            return Ok(ResolvedRange {
-                base_commit,
-                base_tree,
-                target_commit: None,
-                target_tree,
-                base_label,
-                target_label: "WORKTREE".to_string(),
-                is_uncommitted: true,
-                is_staged: false,
-                dirty_warning: None,
-                untracked_included,
-            });
-        }
-
-        let (base_ref, head_ref) = match opts.range {
-            Some(spec) => {
-                if let Some((left, right)) = spec.split_once("...") {
-                    let right = if right.is_empty() { "HEAD" } else { right };
-                    (left.to_string(), right.to_string())
-                } else if let Some((left, right)) = spec.split_once("..") {
-                    let right = if right.is_empty() { "HEAD" } else { right };
-                    (left.to_string(), right.to_string())
-                } else {
-                    (spec.to_string(), "HEAD".to_string())
+        validate_excludes(opts.excludes)?;
+        let local = opts.staged || opts.uncommitted;
+        let (base_label, target_label) = if local {
+            (
+                extract_left_ref(opts.range).unwrap_or_else(|| "HEAD".into()),
+                if opts.staged { "INDEX" } else { "WORKTREE" }.to_owned(),
+            )
+        } else if let Some(spec) = opts.range {
+            let (left, right) = spec
+                .split_once("...")
+                .or_else(|| spec.split_once(".."))
+                .unwrap_or((spec, ""));
+            (
+                left.to_owned(),
+                if right.is_empty() { "HEAD" } else { right }.to_owned(),
+            )
+        } else {
+            (self.default_base_ref()?, "HEAD".into())
+        };
+        // Resolve the selected head once so the merge base and target cannot
+        // silently refer to two revisions when a branch moves during planning.
+        let head = if local { "HEAD" } else { &target_label };
+        let head_commit = self.rev_parse(&format!("{head}^{{commit}}"))?;
+        let base_commit = if local && base_label == "HEAD" {
+            head_commit.clone()
+        } else {
+            self.compute_merge_base(&base_label, &head_commit)?
+        };
+        let (base_tree, raw_target_tree) = if local {
+            (
+                self.rev_parse(&format!("{base_commit}^{{tree}}"))?,
+                self.snapshot_local(opts.staged, opts.no_untracked)?,
+            )
+        } else {
+            // Both commit IDs were pinned above. A missing revision must not
+            // shift the other tree into the wrong slot.
+            let output = self.git_readonly_text(&[
+                "rev-parse",
+                "--revs-only",
+                "--end-of-options",
+                &format!("{base_commit}^{{tree}}"),
+                &format!("{head_commit}^{{tree}}"),
+            ])?;
+            let mut trees = output.lines();
+            match (trees.next(), trees.next(), trees.next()) {
+                (Some(a), Some(b), None) if self.is_oid(a) && self.is_oid(b) => {
+                    (a.to_owned(), b.to_owned())
+                }
+                _ => {
+                    return Err(DiffSliceError::Git(
+                        "cannot resolve both range trees".into(),
+                    ));
                 }
             }
-            None => (self.default_base_ref()?, "HEAD".to_string()),
         };
-
-        let merge_base = self.compute_merge_base(&base_ref, &head_ref)?;
-        let base_tree = self.rev_parse(&format!("{merge_base}^{{tree}}"))?;
-        let target_commit = self.rev_parse(&head_ref)?;
-        let target_tree = self.rev_parse(&format!("{target_commit}^{{tree}}"))?;
-
-        let dirty_warning = if dirty {
-            Some(
-                "Working tree has uncommitted changes that are NOT included in this range. Pass `--uncommitted` or `--staged` to include them."
-                    .to_string(),
-            )
+        let dirty_warning = if !local && self.is_dirty()? {
+            Some("Working tree has uncommitted changes that are NOT included in this range. Pass `--uncommitted` or `--staged` to include them.".into())
         } else {
             None
         };
-
+        let (target_tree, excluded_paths) =
+            self.apply_tree_excludes(&base_tree, &raw_target_tree, opts.excludes)?;
+        let untracked_included = if opts.uncommitted && !opts.no_untracked {
+            self.list_untracked_files()?
+                .into_iter()
+                .filter(|p| excluded_paths.binary_search(p).is_err())
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(ResolvedRange {
-            base_commit: merge_base,
+            base_commit,
             base_tree,
-            target_commit: Some(target_commit),
+            target_commit: (!local).then_some(head_commit),
+            raw_target_tree,
             target_tree,
-            base_label: base_ref,
-            target_label: head_ref,
-            is_uncommitted: false,
-            is_staged: false,
+            object_format: self.object_format.clone(),
+            excludes: opts.excludes.to_vec(),
+            excluded_paths,
+            base_label,
+            target_label,
+            is_uncommitted: opts.uncommitted,
+            is_staged: opts.staged,
             dirty_warning,
-            untracked_included: Vec::new(),
+            untracked_included,
         })
     }
 
-    fn snapshot_staged_tree(&self, base_tree: &str, excludes: &[String]) -> Result<String> {
-        let raw_tree = self.git_readonly_text(&["write-tree"])?.trim().to_string();
-        if excludes.is_empty() {
-            return Ok(raw_tree);
-        }
-        self.apply_tree_excludes(base_tree, &raw_tree, excludes)
-    }
-
-    /// Snapshot the current working tree into a Git tree object using a temporary `GIT_INDEX_FILE`
-    /// so the user's real Git index is never modified.
+    /// Keep the public snapshot entry point consistent with resolve_range.
     pub fn snapshot_working_tree(
         &self,
         base_tree: &str,
         no_untracked: bool,
         excludes: &[String],
     ) -> Result<(String, Vec<String>)> {
-        let untracked_included = if no_untracked {
+        validate_excludes(excludes)?;
+        let raw = self.snapshot_local(false, no_untracked)?;
+        let (tree, removed) = self.apply_tree_excludes(base_tree, &raw, excludes)?;
+        let untracked = if no_untracked {
             Vec::new()
         } else {
             self.list_untracked_files()?
                 .into_iter()
-                .filter(|p| !matches_any_exclude(p, excludes))
+                .filter(|p| removed.binary_search(p).is_err())
                 .collect()
         };
-
-        let tmp_index = self.temp_index_path("snapshot");
-        if let Some(parent) = tmp_index.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let idx_str = tmp_index.to_string_lossy().to_string();
-        let env = [("GIT_INDEX_FILE", idx_str.as_str())];
-
-        let result = (|| -> Result<String> {
-            // Seed temporary index from HEAD (the working tree's true base) rather than a diverged
-            // remote base, then stage tracked or all working-tree changes.
-            let head_tree = self.rev_parse("HEAD^{tree}")?;
-            self.git_with_env_and_stdin(&["read-tree", &head_tree], &env, &[])?;
-            if no_untracked {
-                self.git_with_env_and_stdin(&["add", "-u"], &env, &[])?;
-            } else {
-                self.git_with_env_and_stdin(&["add", "-A"], &env, &[])?;
-            }
-            let tree_out = self.git_with_env_and_stdin(&["write-tree"], &env, &[])?;
-            Ok(String::from_utf8_lossy(&tree_out).trim().to_string())
-        })();
-
-        let _ = std::fs::remove_file(&tmp_index);
-        let raw_tree = result?;
-        let final_tree = if excludes.is_empty() {
-            raw_tree
-        } else {
-            self.apply_tree_excludes(base_tree, &raw_tree, excludes)?
-        };
-        Ok((final_tree, untracked_included))
+        Ok((tree, untracked))
     }
 
-    fn apply_tree_excludes(
+    /// Copy the actual index, including staged additions and deletions. Even
+    /// write-tree may refresh its cache, so run it only on this private copy.
+    fn snapshot_local(&self, staged: bool, no_untracked: bool) -> Result<String> {
+        let index = self.git_readonly_text(&[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "index",
+        ])?;
+        let index = Path::new(index.trim_end_matches(['\r', '\n']));
+        let tmp = self.temp_index_path("snapshot");
+        std::fs::create_dir_all(tmp.parent().expect("temp index parent"))?;
+        let path = tmp.to_string_lossy();
+        let env = [("GIT_INDEX_FILE", path.as_ref())];
+        let result = (|| {
+            if index.try_exists()? {
+                std::fs::copy(index, &tmp)?;
+            }
+            if !self
+                .git_with_env_and_stdin(&["ls-files", "-u", "-z"], &env, &[])?
+                .is_empty()
+            {
+                return Err(DiffSliceError::Git(
+                    "index contains unresolved conflicts".into(),
+                ));
+            }
+            if !staged {
+                let mode = if no_untracked { "-u" } else { "-A" };
+                self.git_with_env_and_stdin(&["add", mode], &env, &[])?;
+            }
+            let tree = self.git_with_env_and_stdin(&["write-tree"], &env, &[])?;
+            Ok(String::from_utf8_lossy(&tree).trim().to_owned())
+        })();
+        let _ = std::fs::remove_file(&tmp);
+        result
+    }
+
+    /// Restore omitted paths from the base as a single literal, NUL-delimited
+    /// pathspec. A rename is one change: matching either side excludes both.
+    pub fn apply_tree_excludes(
         &self,
         base_tree: &str,
         target_tree: &str,
         excludes: &[String],
-    ) -> Result<String> {
-        let raw_diff = self.git_readonly_bytes(&[
+    ) -> Result<(String, Vec<String>)> {
+        if !self.is_oid(base_tree) || !self.is_oid(target_tree) {
+            return Err(DiffSliceError::Config(
+                "invalid tree ID for repository object format".into(),
+            ));
+        }
+        validate_excludes(excludes)?;
+        if excludes.is_empty() {
+            return Ok((target_tree.to_owned(), Vec::new()));
+        }
+        let raw = self.git_readonly_bytes(&[
             "diff-tree",
             "-r",
-            "--name-only",
+            "-M",
+            "--raw",
             "-z",
+            "--no-abbrev",
             base_tree,
             target_tree,
         ])?;
-        let mut to_reset = Vec::new();
-        for chunk in raw_diff.split(|&b| b == 0) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let path = std::str::from_utf8(chunk)
-                .map_err(|e| DiffSliceError::Git(format!("non-utf8 path in diff-tree: {e}")))?;
-            if matches_any_exclude(path, excludes) {
-                to_reset.push(path.to_string());
+        let mut excluded = BTreeSet::new();
+        for entry in diff::parse_raw_diff_tree_z(&raw)? {
+            let renamed = match entry.status {
+                diff::FileStatus::Renamed { old_path } => Some(old_path),
+                _ => None,
+            };
+            if matches_any_exclude(&entry.path, excludes)
+                || renamed
+                    .as_ref()
+                    .is_some_and(|p| matches_any_exclude(p, excludes))
+            {
+                excluded.insert(entry.path);
+                excluded.extend(renamed);
             }
         }
-        if to_reset.is_empty() {
-            return Ok(target_tree.to_string());
+        if excluded.is_empty() {
+            return Ok((target_tree.to_owned(), Vec::new()));
         }
 
-        let tmp_index = self.temp_index_path("exclude");
-        if let Some(parent) = tmp_index.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let idx_str = tmp_index.to_string_lossy().to_string();
-        let env = [("GIT_INDEX_FILE", idx_str.as_str())];
-
-        let result = (|| -> Result<String> {
+        let tmp = self.temp_index_path("exclude");
+        std::fs::create_dir_all(tmp.parent().expect("temp index parent"))?;
+        let path = tmp.to_string_lossy();
+        let env = [("GIT_INDEX_FILE", path.as_ref())];
+        let result = (|| {
             self.git_with_env_and_stdin(&["read-tree", target_tree], &env, &[])?;
-            let mut info = Vec::new();
-            for p in &to_reset {
-                // Restore base_tree entry if it existed, otherwise remove from tree.
-                let base_ls = self.git_readonly(&["ls-tree", "-z", base_tree, "--", p])?;
-                let stdout = String::from_utf8_lossy(&base_ls.stdout);
-                if let Some(entry) = stdout.split('\0').next().filter(|s| !s.is_empty())
-                    && let Some((meta, path_part)) = entry.split_once('\t')
-                {
-                    let fields: Vec<&str> = meta.split_whitespace().collect();
-                    if fields.len() >= 3 {
-                        info.extend_from_slice(
-                            format!("{} {}\t{}\0", fields[0], fields[2], path_part).as_bytes(),
-                        );
-                        continue;
-                    }
-                }
-                info.extend_from_slice(
-                    format!("0 0000000000000000000000000000000000000000\t{p}\0").as_bytes(),
-                );
+            let mut pathspec = Vec::new();
+            for p in &excluded {
+                pathspec.extend_from_slice(p.as_bytes());
+                pathspec.push(0);
             }
-            if !info.is_empty() {
-                self.git_with_env_and_stdin(&["update-index", "-z", "--index-info"], &env, &info)?;
-            }
-            let out = self.git_with_env_and_stdin(&["write-tree"], &env, &[])?;
-            Ok(String::from_utf8_lossy(&out).trim().to_string())
+            self.git_with_env_and_stdin(
+                &[
+                    "--literal-pathspecs",
+                    "restore",
+                    "--staged",
+                    "--source",
+                    base_tree,
+                    "--pathspec-from-file=-",
+                    "--pathspec-file-nul",
+                ],
+                &env,
+                &pathspec,
+            )?;
+            let tree = self.git_with_env_and_stdin(&["write-tree"], &env, &[])?;
+            Ok((
+                String::from_utf8_lossy(&tree).trim().to_owned(),
+                excluded.into_iter().collect(),
+            ))
         })();
-
-        let _ = std::fs::remove_file(&tmp_index);
+        let _ = std::fs::remove_file(&tmp);
         result
     }
 
     pub fn read_blob_by_sha(&self, sha: &str) -> Result<Vec<u8>> {
         if let Some(bytes) = self.batch.read_blob(sha)? {
-            self.batch.remember_blob_sha(&bytes, sha);
             return Ok(bytes);
         }
-        let bytes = self.git_readonly_bytes(&["cat-file", "blob", sha])?;
-        self.batch.remember_blob_sha(&bytes, sha);
-        Ok(bytes)
+        self.git_readonly_bytes(&["cat-file", "blob", sha])
     }
 
     pub fn hash_object_blob(&self, bytes: &[u8]) -> Result<String> {
@@ -677,11 +730,47 @@ impl GitRepo {
     /// Execute a batch of ref creations/updates/deletions atomically using a single
     /// `git update-ref --stdin` transaction with CAS (`old_sha`) verification.
     pub fn apply_ref_updates_atomic(&self, updates: &[RefUpdate], reflog_msg: &str) -> Result<()> {
-        if updates.is_empty() {
+        self.apply_ref_updates_verified(updates, &std::collections::BTreeMap::new(), reflog_msg)
+    }
+
+    /// Lock unchanged branches in the same transaction as changed tips and
+    /// DiffSlice metadata, so a concurrent writer cannot invalidate the stack.
+    pub fn apply_ref_updates_verified(
+        &self,
+        updates: &[RefUpdate],
+        verify: &std::collections::BTreeMap<String, String>,
+        reflog_msg: &str,
+    ) -> Result<()> {
+        if updates.is_empty() && verify.is_empty() {
             return Ok(());
         }
+        let valid_ref = |name: &str| {
+            (name.starts_with("refs/heads/") || name.starts_with("refs/diffslice/"))
+                && !name
+                    .bytes()
+                    .any(|c| c.is_ascii_control() || c.is_ascii_whitespace())
+        };
         let mut script = String::from("start\n");
+        for (name, tip) in verify {
+            if !valid_ref(name) || !self.is_oid(tip) {
+                return Err(DiffSliceError::Git(
+                    "invalid reference or expected tip".into(),
+                ));
+            }
+            script.push_str(&format!("option no-deref\nverify {name} {tip}\n"));
+        }
         for u in updates {
+            if !valid_ref(&u.full_ref)
+                || u.new_sha
+                    .iter()
+                    .chain(&u.old_sha)
+                    .any(|oid| !self.is_oid(oid))
+            {
+                return Err(DiffSliceError::Git(
+                    "invalid ref or mismatched object format".into(),
+                ));
+            }
+            script.push_str("option no-deref\n");
             match (&u.new_sha, &u.old_sha) {
                 (Some(new_s), Some(old_s)) => {
                     script.push_str(&format!("update {} {} {}\n", u.full_ref, new_s, old_s));
@@ -693,7 +782,10 @@ impl GitRepo {
                     script.push_str(&format!("delete {} {}\n", u.full_ref, old_s));
                 }
                 (None, None) => {
-                    script.push_str(&format!("delete {}\n", u.full_ref));
+                    return Err(DiffSliceError::Git(format!(
+                        "refusing to delete {} without an expected old object ID",
+                        u.full_ref
+                    )));
                 }
             }
         }
@@ -759,19 +851,41 @@ fn extract_left_ref(range: Option<&str>) -> Option<String> {
     }
 }
 
+fn validate_excludes(excludes: &[String]) -> Result<()> {
+    for pat in excludes {
+        let p = pat.trim().replace('\\', "/");
+        let stars = p.matches('*').count();
+        let simple = stars == 0 || (stars == 1 && (p.starts_with('*') || p.ends_with('*')));
+        let directory = stars == 2 && p.ends_with("/**");
+        if p.trim_matches('/').is_empty()
+            || p.contains(['?', '[', ']', '{', '}', '\0'])
+            || !(simple || directory)
+        {
+            return Err(DiffSliceError::Config(format!(
+                "unsupported --exclude pattern {pat:?}; use a path, *.suffix, prefix*, or dir/**"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn matches_any_exclude(path: &str, excludes: &[String]) -> bool {
     let norm = path.replace('\\', "/");
     excludes.iter().any(|pat| {
         let p = pat.trim().replace('\\', "/");
-        if p.is_empty() {
-            return false;
+        let anchored = p.starts_with('/') || p.starts_with("./");
+        let p = p.trim_start_matches("./").trim_matches('/');
+        if let Some(dir) = p.strip_suffix("/**") {
+            return norm == dir || norm.starts_with(&format!("{dir}/"));
         }
         if let Some(suffix) = p.strip_prefix('*') {
             norm.ends_with(suffix)
         } else if let Some(prefix) = p.strip_suffix('*') {
             norm.starts_with(prefix)
         } else {
-            norm == p || norm.starts_with(&format!("{p}/")) || norm.ends_with(&format!("/{p}"))
+            norm == p
+                || norm.starts_with(&format!("{p}/"))
+                || (!anchored && norm.ends_with(&format!("/{p}")))
         }
     })
 }

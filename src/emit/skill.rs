@@ -23,6 +23,13 @@ description: Split large AI-generated PRs, branches, or working-tree diffs into 
 5. **Never Clobber Active or Existing Branches:** Detect the real base branch (`git symbolic-ref --short refs/remotes/origin/HEAD` or ask the user) instead of blindly assuming `main`. Always pick a task-specific prefix (`--prefix slice/<topic>`, NOT a reused `slice/feature`), never pass `--force` without asking, and never target the currently checked-out branch.
 6. **Untracked-File Guardrail for `--uncommitted`:** Run `git status --short` BEFORE using `--uncommitted`. If untracked scratch files, logs, or `.env` files exist, pass `--no-untracked`, `--staged`, or `--exclude <path>` so secrets never leak into commits. Never run `git reset --hard` on the user's working tree after slicing.
 
+## MCP preview and approval
+
+- Use `diffslice_plan` or `diffslice_explain` to inspect. MCP defaults to static planning. A server operator can trust one repository by setting `DIFFSLICE_MCP_TRUSTED_REPO` to its exact root before starting the server. Only then use `no_verify: false` for checks from trusted local configuration. Never supply arbitrary shell commands as tool inputs.
+- Before a local change, send the specific mutation tool `dry_run: true` with the intended arguments, including explicit `no_verify: true` for intentionally static operations or `no_verify: false` for checked operations. The undo tool needs no verification argument.
+- Show the complete preview and obtain approval. In the same connection, repeat that tool with identical arguments, `dry_run: false`, `confirm: true` and the returned `preview_id`. A preview expires after 120 seconds and can be consumed only once. A new preview replaces the previous one.
+- A stale, rejected or changed operation needs fresh preview and approval. No MCP tool submits to a remote forge.
+
 ## Standard Workflow
 
 ### Step 1 — Plan & Inspect JSON Output (Read-Only)
@@ -49,13 +56,13 @@ diffslice plan --staged --json
 - **Rust:** Auto-detected natively (`cargo check --all-targets --message-format=json`, using an isolated warm target dir under `.git/diffslice/cargo-target`, with AST `mod` / `use crate::` / workspace dependency awareness).
 - **Java / Kotlin & C# / .NET:** Auto-detected via Gradle/Maven (`gradlew`/`mvn`) and `dotnet build --no-restore`, plus cross-language `.proto` / `schema.prisma` / `.graphql` dependency edges.
 - **Large Newly Added Files:** Pass `--split-new-files` to progressively split oversized newly created files along AST declaration boundaries.
-- **Day-2 Stack Lifecycle (`absorb` & `restack`):** Run `diffslice absorb --prefix slice/<topic>` to route working-tree review fixes directly into the owning stack layer and rebase upper slices cleanly, or `diffslice restack --onto main` after upstream merges.
+- **Day-2 Stack Lifecycle (`absorb` & `restack`):** Preview `diffslice absorb --prefix slice/<topic> --dry-run` from detached HEAD at the current stack tip to route working-tree review fixes directly into the owning stack layer and rebase upper slices cleanly, or `diffslice restack --onto main --dry-run` after upstream merges.
 - **Interactive TUI & MCP Server:** Launch `diffslice tui` (`plan -i`) for visual slice editing, or configure `diffslice mcp` in Cursor / VS Code / Zed / Claude Desktop for native MCP tool calls.
 - **Debugging Couplings & Cycles:** Run `diffslice explain <base>..HEAD` (or `--path <file> --format mermaid`) whenever files stay glued together or collapse into fewer slices than expected.
 - **Cleaning Merged Stack Branches:** Run `diffslice clean --prefix slice/<topic> --merged --dry-run` before removing merged branches.
 
 ### Step 2 — Optional Plan-Edit-Apply & Materialization (After User Approval)
-To save time on slow compilers or customize commit titles/bodies cleanly, save and apply a plan:
+To customize commit titles, save a plan. The loader validates it and reruns checks. Historical verification is not authorization to write.
 ```bash
 diffslice plan <base>..HEAD --save-plan /tmp/diffslice-plan.json --json
 # (Optionally edit `custom_title` / `custom_body` in the JSON file to match repo conventions)
