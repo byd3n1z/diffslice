@@ -6,8 +6,8 @@ use regex::Regex;
 
 use crate::error::Result;
 use crate::oracle::{
-    Diagnostic, Oracle, OracleContext, OracleOutcome, Severity, find_executable_in_path,
-    normalize_diag_path, run_command_with_timeout, snippet, strip_ansi,
+    Diagnostic, Oracle, OracleContext, OracleOutcome, OracleScope, Severity,
+    find_executable_in_path, normalize_diag_path, run_command_with_timeout, snippet, strip_ansi,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -22,6 +22,7 @@ pub struct TypeScriptOracle {
     tsconfig_rel: PathBuf,
     mode: TsConfigMode,
     label: String,
+    scope: OracleScope,
 }
 
 impl TypeScriptOracle {
@@ -97,6 +98,21 @@ impl TypeScriptOracle {
                 tsconfig_rel,
                 mode,
                 label,
+                scope: OracleScope {
+                    extensions: vec![
+                        "ts".into(),
+                        "tsx".into(),
+                        "mts".into(),
+                        "cts".into(),
+                        "js".into(),
+                        "jsx".into(),
+                        "mjs".into(),
+                        "cjs".into(),
+                        "json".into(),
+                    ],
+                    manifest_names: vec!["tsconfig.json".into(), "package.json".into()],
+                    path_prefixes: Vec::new(),
+                },
             });
         }
 
@@ -158,6 +174,10 @@ fn inspect_tsconfig_mode(tsconfig_path: &Path) -> TsConfigMode {
 impl Oracle for TypeScriptOracle {
     fn name(&self) -> String {
         self.label.clone()
+    }
+
+    fn scope(&self) -> Option<&OracleScope> {
+        Some(&self.scope)
     }
 
     fn run(&self, ctx: &OracleContext<'_>) -> Result<OracleOutcome> {

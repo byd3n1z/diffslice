@@ -1,5 +1,6 @@
 use std::process::Command;
 
+use crate::analysis::graph::DependencyGraph;
 use crate::emit::git_stack::emit_git_stack;
 use crate::emit::{EmitMode, EmitOptions, EmitResult, shell_quote, strip_remote_prefix};
 use crate::error::{DiffSliceError, Result};
@@ -18,6 +19,7 @@ use crate::planner::partition::PlannedSlice;
 pub fn emit_gh_stack(
     repo: &GitRepo,
     range: &ResolvedRange,
+    dag: Option<&DependencyGraph>,
     slices: &[PlannedSlice],
     opts: &EmitOptions,
 ) -> Result<EmitResult> {
@@ -41,7 +43,7 @@ pub fn emit_gh_stack(
         }
     }
 
-    let mut res = emit_git_stack(repo, range, slices, opts, EmitMode::GhStack)?;
+    let mut res = emit_git_stack(repo, range, dag, slices, opts, EmitMode::GhStack)?;
 
     if repo.looks_like_fork() {
         res.warnings.push(

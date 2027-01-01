@@ -3,7 +3,21 @@ use std::path::Path;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
+use crate::analysis::graph::Layer;
 use crate::error::{DiffSliceError, Result};
+
+/// Declarative `.diffslice.toml` rule (`[[rules]]`) for pinning layers or grouping related files.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SliceRule {
+    pub name: String,
+    /// Path prefixes, exact paths, or simple `*` suffix/prefix patterns (e.g. `prisma/**`, `*.graphql`).
+    pub paths: Vec<String>,
+    /// Bind all matched units into the same Tarjan SCC so they always land in the same slice.
+    #[serde(default)]
+    pub group_together: bool,
+    /// Override architectural layer classification for matched paths.
+    pub layer: Option<Layer>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -67,6 +81,12 @@ pub struct RepoConfig {
     pub gpg_sign: Option<bool>,
     /// Structured per-service/per-language oracle definitions for monorepos.
     pub oracles: Option<Vec<ConfiguredOracle>>,
+    /// Declarative grouping and layer-pinning rules (`[[rules]]`).
+    pub rules: Option<Vec<SliceRule>>,
+    /// Enable AST splitting of brand-new (`Added`) files exceeding `max_loc` (default: false).
+    pub split_new_files: Option<bool>,
+    /// Max parallel oracle threads per slice (default: 4; `1` disables parallel execution).
+    pub jobs: Option<usize>,
 }
 
 /// Resolved runtime settings after merging `.diffslice.toml` and CLI flags.
@@ -92,6 +112,9 @@ pub struct RuntimeConfig {
     pub trailers: Vec<String>,
     pub verbose: bool,
     pub oracles: Vec<ConfiguredOracle>,
+    pub rules: Vec<SliceRule>,
+    pub split_new_files: bool,
+    pub jobs: usize,
 }
 
 pub fn default_exclude_from_loc() -> Vec<String> {
@@ -133,6 +156,9 @@ impl Default for RuntimeConfig {
             trailers: Vec::new(),
             verbose: false,
             oracles: Vec::new(),
+            rules: Vec::new(),
+            split_new_files: false,
+            jobs: 4,
         }
     }
 }
@@ -176,6 +202,9 @@ impl RepoConfig {
             trailers: Vec::new(),
             verbose: false,
             oracles: self.oracles.unwrap_or_default(),
+            rules: self.rules.unwrap_or_default(),
+            split_new_files: self.split_new_files.unwrap_or(defaults.split_new_files),
+            jobs: self.jobs.unwrap_or(defaults.jobs).max(1),
         }
     }
 }
@@ -195,4 +224,54 @@ pub fn path_excluded_from_loc(path: &str, patterns: &[String]) -> bool {
             file_name == p || lower.ends_with(&format!("/{p}")) || lower == p
         }
     })
+}
+
+/// Glob/prefix matcher used by `.diffslice.toml` `[[rules]]` (supports `**`, `*`, `?`, and exact paths).
+pub fn path_matches_rule_pattern(path: &str, pattern: &str) -> bool {
+    let norm = path.replace('\\', "/");
+    let pat = pattern.trim().replace('\\', "/");
+    if pat.is_empty() {
+        return false;
+    }
+    if let Some(dir) = pat.strip_suffix("/**") {
+        let d = dir.trim_end_matches('/');
+        return norm == d || norm.starts_with(&format!("{d}/"));
+    }
+    if pat.contains('*') || pat.contains('?') {
+        return glob_match_posix(&pat, &norm);
+    }
+    norm == pat || norm.ends_with(&format!("/{pat}"))
+}
+
+fn glob_match_posix(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    glob_match_rec(&p, &t)
+}
+
+fn glob_match_rec(p: &[char], t: &[char]) -> bool {
+    if p.is_empty() {
+        return t.is_empty();
+    }
+    if p.len() >= 2 && p[0] == '*' && p[1] == '*' {
+        let rest_p = if p.len() >= 3 && p[2] == '/' {
+            &p[3..]
+        } else {
+            &p[2..]
+        };
+        if glob_match_rec(rest_p, t) {
+            return true;
+        }
+        return !t.is_empty() && glob_match_rec(p, &t[1..]);
+    }
+    match p[0] {
+        '*' => {
+            if glob_match_rec(&p[1..], t) {
+                return true;
+            }
+            !t.is_empty() && t[0] != '/' && glob_match_rec(p, &t[1..])
+        }
+        '?' => !t.is_empty() && t[0] != '/' && glob_match_rec(&p[1..], &t[1..]),
+        ch => !t.is_empty() && t[0] == ch && glob_match_rec(&p[1..], &t[1..]),
+    }
 }

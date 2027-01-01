@@ -1,9 +1,19 @@
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap_complete::Shell;
 
 use crate::config::{CommitStyle, RuntimeConfig};
 use crate::emit::EmitMode;
+use crate::explain::ExplainFormat;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "kebab-case")]
+pub enum PlanFormat {
+    Text,
+    Json,
+    GithubComment,
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -37,6 +47,15 @@ pub enum Commands {
 
     /// Atomically undo the last `diffslice apply` ref changes recorded in `.git/diffslice/last-apply.json`.
     Undo(UndoArgs),
+
+    /// Inspect why files/units were grouped or ordered together, detect dependency cycles, and export Mermaid/DOT graphs.
+    Explain(ExplainArgs),
+
+    /// Safely remove stale or already-merged local `<prefix>/*` stack branches (never touches checked-out branches).
+    Clean(CleanArgs),
+
+    /// Generate shell completion scripts for bash, zsh, fish, powershell, or elvish.
+    Completions(CompletionsArgs),
 
     /// Install a `SKILL.md` runbook for Claude Code and/or Codex CLI.
     InitSkill(InitSkillArgs),
@@ -95,6 +114,18 @@ pub struct SharedSliceArgs {
     #[arg(long, overrides_with = "colocate_tests")]
     pub no_colocate_tests: bool,
 
+    /// Progressively split large newly added source files along AST declaration boundaries.
+    #[arg(long, overrides_with = "no_split_new_files")]
+    pub split_new_files: bool,
+
+    /// Keep newly added files atomic (overrides `split_new_files = true` in `.diffslice.toml`).
+    #[arg(long, overrides_with = "split_new_files")]
+    pub no_split_new_files: bool,
+
+    /// Maximum concurrent oracle processes when multiple independent oracles run on a slice (default: 4).
+    #[arg(long)]
+    pub jobs: Option<usize>,
+
     /// Wall-clock timeout in seconds per oracle invocation (`0` disables timeout; default: 120).
     #[arg(long)]
     pub oracle_timeout: Option<u64>,
@@ -128,6 +159,14 @@ impl SharedSliceArgs {
         } else if self.no_colocate_tests {
             cfg.colocate_tests = false;
         }
+        if self.split_new_files {
+            cfg.split_new_files = true;
+        } else if self.no_split_new_files {
+            cfg.split_new_files = false;
+        }
+        if let Some(j) = self.jobs {
+            cfg.jobs = j.max(1);
+        }
         if let Some(t) = self.oracle_timeout {
             cfg.oracle_timeout_secs = t;
         }
@@ -141,6 +180,10 @@ impl SharedSliceArgs {
 pub struct PlanArgs {
     #[command(flatten)]
     pub shared: SharedSliceArgs,
+
+    /// Output presentation format (`text`, `json`, or `github-comment` for sticky PR comments).
+    #[arg(long, value_enum)]
+    pub format: Option<PlanFormat>,
 
     /// Save the verified plan to a JSON file that can be edited and passed to `apply --from-plan`.
     #[arg(long)]
@@ -248,6 +291,46 @@ pub struct UndoArgs {
     /// Revert even if emitted branches were moved manually after `diffslice apply`.
     #[arg(short, long)]
     pub force: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ExplainArgs {
+    #[command(flatten)]
+    pub shared: SharedSliceArgs,
+
+    /// Filter explanation to units matching this path (or substring) and their 1-hop dependencies.
+    #[arg(long)]
+    pub path: Option<String>,
+
+    /// Output format (`text`, `mermaid`, `dot`, or `json`).
+    #[arg(long, value_enum, default_value_t = ExplainFormat::Text)]
+    pub format: ExplainFormat,
+}
+
+#[derive(Debug, Args)]
+pub struct CleanArgs {
+    /// Branch prefix to clean (defaults to `.diffslice.toml` `branch_prefix` or `slice`).
+    #[arg(long)]
+    pub prefix: Option<String>,
+
+    /// Only delete branches whose tip is already an ancestor of `--base` (or the default base branch).
+    #[arg(long)]
+    pub merged: bool,
+
+    /// Base branch/commit used with `--merged` (auto-detected if omitted).
+    #[arg(long)]
+    pub base: Option<String>,
+
+    /// Preview which branches would be deleted without modifying any Git refs.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct CompletionsArgs {
+    /// Target shell (`bash`, `zsh`, `fish`, `powershell`, or `elvish`).
+    #[arg(value_enum)]
+    pub shell: Shell,
 }
 
 #[derive(Debug, Args)]

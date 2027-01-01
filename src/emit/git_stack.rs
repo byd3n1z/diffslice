@@ -1,6 +1,8 @@
+use crate::analysis::graph::DependencyGraph;
+use crate::emit::narrative::build_rich_commit_message;
 use crate::emit::{
-    EmitMode, EmitOptions, EmitResult, EmittedLayer, build_commit_message, build_stack_markdown,
-    prepare_ref_updates, save_undo_manifest, shell_quote,
+    EmitMode, EmitOptions, EmitResult, EmittedLayer, build_stack_markdown, prepare_ref_updates,
+    save_undo_manifest, shell_quote,
 };
 use crate::error::{DiffSliceError, Result};
 use crate::git::{GitRepo, ResolvedRange};
@@ -11,6 +13,7 @@ use crate::planner::partition::PlannedSlice;
 pub fn emit_git_stack(
     repo: &GitRepo,
     range: &ResolvedRange,
+    dag: Option<&DependencyGraph>,
     slices: &[PlannedSlice],
     opts: &EmitOptions,
     mode: EmitMode,
@@ -20,9 +23,8 @@ pub fn emit_git_stack(
     let mut parent_label = range.base_label.clone();
     let mut layers = Vec::with_capacity(slices.len());
     let mut branch_commits: Vec<(String, String)> = Vec::with_capacity(slices.len());
-    let total = slices.len();
 
-    for slice in slices {
+    for (slice_idx, slice) in slices.iter().enumerate() {
         let tree_sha = slice.tree_sha.clone().ok_or_else(|| {
             DiffSliceError::Git(format!(
                 "missing synthesized tree SHA for slice {}",
@@ -34,7 +36,7 @@ pub fn emit_git_stack(
         } else {
             format!("{clean_prefix}/{}", slice.slug)
         };
-        let msg = build_commit_message(repo, slice, total, opts);
+        let msg = build_rich_commit_message(repo, dag, slices, slice_idx, &range.base_label, opts);
         let title = msg.lines().next().unwrap_or(&slice.slug).to_string();
 
         let commit_sha = if opts.dry_run {

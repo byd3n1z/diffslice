@@ -3,6 +3,7 @@ pub mod cli;
 pub mod config;
 pub mod emit;
 pub mod error;
+pub mod explain;
 pub mod git;
 pub mod oracle;
 pub mod output;

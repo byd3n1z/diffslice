@@ -2,6 +2,7 @@ pub mod commits;
 pub mod gh_stack;
 pub mod git_stack;
 pub mod glab_stack;
+pub mod narrative;
 pub mod skill;
 
 use std::collections::BTreeSet;
@@ -79,6 +80,16 @@ pub struct UndoManifest {
 pub struct UndoResult {
     pub reverted_refs: Vec<String>,
     pub deleted_refs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CleanResult {
+    pub prefix: String,
+    pub dry_run: bool,
+    pub merged_only: bool,
+    pub deleted_branches: Vec<String>,
+    pub skipped_checked_out: Vec<String>,
+    pub kept_unmerged: Vec<String>,
 }
 
 pub fn build_commit_message(
@@ -335,6 +346,77 @@ pub fn run_undo(repo: &GitRepo, force: bool) -> Result<UndoResult> {
     Ok(UndoResult {
         reverted_refs,
         deleted_refs,
+    })
+}
+
+/// Safely delete stale or merged local stack branches under `<prefix>/*` using atomic ref updates,
+/// never deleting any currently checked-out branch.
+pub fn run_clean(
+    repo: &GitRepo,
+    prefix: &str,
+    merged_only: bool,
+    base_override: Option<&str>,
+    dry_run: bool,
+) -> Result<CleanResult> {
+    let clean_prefix = prefix.trim_end_matches('/');
+    if clean_prefix.is_empty() {
+        return Err(DiffSliceError::Config(
+            "`--prefix` must not be empty when running `diffslice clean`".to_string(),
+        ));
+    }
+
+    let branches = repo.list_branches_with_prefix(clean_prefix)?;
+    let checked_out = repo.checked_out_branches()?;
+
+    let base_commit = if merged_only {
+        let base_ref = match base_override {
+            Some(b) => b.to_string(),
+            None => repo.default_base_ref()?,
+        };
+        Some(repo.rev_parse(&base_ref)?)
+    } else {
+        None
+    };
+
+    let mut updates = Vec::new();
+    let mut deleted_branches = Vec::new();
+    let mut skipped_checked_out = Vec::new();
+    let mut kept_unmerged = Vec::new();
+
+    for branch in branches {
+        if checked_out.contains(&branch) {
+            skipped_checked_out.push(branch);
+            continue;
+        }
+        let full_ref = format!("refs/heads/{branch}");
+        let Some(old_sha) = repo.ref_sha(&full_ref) else {
+            continue;
+        };
+        if let Some(ref base_sha) = base_commit
+            && !repo.is_ancestor(&old_sha, base_sha)
+        {
+            kept_unmerged.push(branch);
+            continue;
+        }
+        deleted_branches.push(branch);
+        updates.push(RefUpdate {
+            full_ref,
+            new_sha: None,
+            old_sha: Some(old_sha),
+        });
+    }
+
+    if !dry_run && !updates.is_empty() {
+        repo.apply_ref_updates_atomic(&updates, "diffslice: clean stack branches")?;
+    }
+
+    Ok(CleanResult {
+        prefix: clean_prefix.to_string(),
+        dry_run,
+        merged_only,
+        deleted_branches,
+        skipped_checked_out,
+        kept_unmerged,
     })
 }
 

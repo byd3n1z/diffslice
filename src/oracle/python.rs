@@ -5,8 +5,8 @@ use regex::Regex;
 
 use crate::error::Result;
 use crate::oracle::{
-    Diagnostic, Oracle, OracleContext, OracleOutcome, Severity, find_executable_in_path,
-    normalize_diag_path, run_command_with_timeout, snippet, strip_ansi,
+    Diagnostic, Oracle, OracleContext, OracleOutcome, OracleScope, Severity,
+    find_executable_in_path, normalize_diag_path, run_command_with_timeout, snippet, strip_ansi,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +44,7 @@ impl PythonCheckerKind {
 pub struct PythonOracle {
     kind: PythonCheckerKind,
     bin: PathBuf,
+    scope: OracleScope,
 }
 
 impl PythonOracle {
@@ -100,7 +101,19 @@ impl PythonOracle {
                             .to_string(),
                     );
                 }
-                return Ok((Some(Self { kind, bin }), notes));
+                let scope = OracleScope {
+                    extensions: vec!["py".into(), "pyi".into()],
+                    manifest_names: vec![
+                        "pyproject.toml".into(),
+                        "setup.py".into(),
+                        "setup.cfg".into(),
+                        "pyrightconfig.json".into(),
+                        "mypy.ini".into(),
+                        "ruff.toml".into(),
+                    ],
+                    path_prefixes: Vec::new(),
+                };
+                return Ok((Some(Self { kind, bin, scope }), notes));
             }
         }
 
@@ -142,6 +155,10 @@ impl Oracle for PythonOracle {
             PythonCheckerKind::Mypy => "mypy".to_string(),
             PythonCheckerKind::Ruff => "ruff check (F821,F401)".to_string(),
         }
+    }
+
+    fn scope(&self) -> Option<&OracleScope> {
+        Some(&self.scope)
     }
 
     fn run(&self, ctx: &OracleContext<'_>) -> Result<OracleOutcome> {

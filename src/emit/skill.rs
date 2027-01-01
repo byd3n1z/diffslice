@@ -46,7 +46,10 @@ diffslice plan --staged --json
 - **TypeScript / Turborepo Monorepo:** Run codegen (`prisma generate`, `graphql-codegen`) first if required; if root `tsconfig.json` is absent or uses custom scripts, pass `--verify-cmd "pnpm turbo typecheck"` (or configure `link_paths` in `.diffslice.toml`).
 - **Python (FastAPI / Django / `uv`):** Prefer `ty`, `pyright`, or `mypy`. Add `--python-extra-cmd "pytest --collect-only"` (or `--verify-cmd "uv run ty check && uv run pytest --collect-only"`) to validate imports and fixtures. If Alembic/Django/SQL migrations are present, verify in the plan that migrations land before ORM models/queries and `down_revision` chains are intact.
 - **Go:** Default oracle runs `go test -run=^$ ./...` (compiles both packages and `*_test.go`). For custom builds or tags, pass `--verify-cmd "go test -tags=... -run=^$ ./..."`.
-- **Rust:** Pass `--verify-cmd "cargo check --all-targets"`.
+- **Rust:** Auto-detected natively (`cargo check --all-targets --message-format=json`, using an isolated warm target dir under `.git/diffslice/cargo-target`, with AST `mod` / `use crate::` / workspace dependency awareness).
+- **Large Newly Added Files:** Pass `--split-new-files` to progressively split oversized newly created files along AST declaration boundaries.
+- **Debugging Couplings & Cycles:** Run `diffslice explain <base>..HEAD` (or `--path <file> --format mermaid`) whenever files stay glued together or collapse into fewer slices than expected.
+- **Cleaning Merged Stack Branches:** Run `diffslice clean --prefix slice/<topic> --merged --dry-run` before removing merged branches.
 
 ### Step 2 — Optional Plan-Edit-Apply & Materialization (After User Approval)
 To save time on slow compilers or customize commit titles/bodies cleanly, save and apply a plan:

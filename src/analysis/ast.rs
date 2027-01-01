@@ -71,6 +71,14 @@ pub struct MigrationMeta {
     pub django_dependencies: Vec<(String, String)>,
 }
 
+/// Rust `mod foo;` (or `#[path = "..."] mod foo;`) submodule declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RustModDecl {
+    pub name: String,
+    pub explicit_path: Option<String>,
+    pub is_cfg_test: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FileAnalysis {
     pub language: Option<Language>,
@@ -80,17 +88,19 @@ pub struct FileAnalysis {
     pub exported_symbols: BTreeSet<String>,
     pub is_mostly_types: bool,
     pub migration: MigrationMeta,
+    pub rust_mod_decls: Vec<RustModDecl>,
 }
 
 /// Analyze a source file using 100% pure-Rust parsers (`oxc_parser` for TS/JS,
-/// `rustpython-parser` for Python, structured pure-Rust parser for Go).
+/// `rustpython-parser` for Python, structured pure-Rust parsers for Go and Rust).
 pub fn analyze_source(path: &str, text: &str) -> FileAnalysis {
     let lang = Language::from_path(path);
     let mut analysis = match lang {
         Language::TypeScript | Language::JavaScript => analyze_ts_js(path, text),
         Language::Python => analyze_python(path, text),
         Language::Go => analyze_go(text),
-        Language::Rust | Language::Other => FileAnalysis::default(),
+        Language::Rust => analyze_rust(text),
+        Language::Other => FileAnalysis::default(),
     };
     analysis.language = Some(lang);
     analysis
@@ -834,50 +844,360 @@ fn strip_go_line_comment(line: &str) -> &str {
     line
 }
 
+/// Structured pure-Rust analyzer for Rust (`.rs`) files: extracts `mod foo;` declarations
+/// (including `#[path = "..."]` and `#[cfg(test)]`), expands nested `use crate::{a, b::C};` trees,
+/// and records brace-balanced top-level `AstBlock` spans.
+fn analyze_rust(text: &str) -> FileAnalysis {
+    let mut analysis = FileAnalysis::default();
+    let mod_decl_re = Regex::new(r#"^(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;"#)
+        .expect("valid regex");
+    let path_attr_re = Regex::new(r#"#\[\s*path\s*=\s*"([^"]+)"\s*\]"#).expect("valid regex");
+    let item_re = Regex::new(
+        r#"^(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?(?:async\s+)?(?:const\s+)?(fn|struct|enum|trait|type|const|static|mod|impl|macro_rules!)\s*(?:<[^>]*>\s*)?([A-Za-z_][A-Za-z0-9_]*)?"#,
+    )
+    .expect("valid regex");
+
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0usize;
+    let mut pending_cfg_test = false;
+    let mut pending_path_attr: Option<String> = None;
+    let mut pending_attr_start: Option<usize> = None;
+    let mut type_decls = 0usize;
+    let mut value_decls = 0usize;
+
+    while i < lines.len() {
+        let stripped = strip_go_line_comment(lines[i]).trim();
+        if stripped.is_empty() {
+            i += 1;
+            continue;
+        }
+
+        // Inner crate attributes `#![...]`
+        if stripped.starts_with("#![") {
+            i += 1;
+            continue;
+        }
+
+        // Outer attributes `#[...]`
+        if stripped.starts_with("#[") {
+            if pending_attr_start.is_none() {
+                pending_attr_start = Some(i);
+            }
+            if stripped.contains("cfg(test)") {
+                pending_cfg_test = true;
+            }
+            if let Some(cap) = path_attr_re.captures(stripped) {
+                pending_path_attr = Some(cap[1].to_string());
+            }
+            i += 1;
+            continue;
+        }
+
+        let block_start = pending_attr_start.take().unwrap_or(i);
+        let is_cfg_test = std::mem::take(&mut pending_cfg_test);
+        let explicit_path = pending_path_attr.take();
+
+        // `use ...;` (single or multi-line brace groups)
+        if stripped.starts_with("use ")
+            || (stripped.starts_with("pub") && stripped.contains(" use "))
+        {
+            let is_reexport = stripped.starts_with("pub");
+            let mut end = i + 1;
+            let mut full = stripped.to_string();
+            while !full.contains(';') && end < lines.len() {
+                full.push(' ');
+                full.push_str(strip_go_line_comment(lines[end]).trim());
+                end += 1;
+            }
+            for expanded in expand_rust_use_statement(&full) {
+                analysis.imports.push(ImportRef {
+                    specifier: expanded,
+                    py_level: 0,
+                    symbols: Vec::new(),
+                    is_reexport,
+                });
+            }
+            analysis.blocks.push(AstBlock {
+                start_line: block_start,
+                end_line: end,
+                is_import: true,
+                is_export: is_reexport,
+                is_type_only: false,
+                defined_symbols: Vec::new(),
+            });
+            i = end;
+            continue;
+        }
+
+        // External file module declaration: `mod foo;`
+        if let Some(cap) = mod_decl_re.captures(stripped) {
+            let name = cap[1].to_string();
+            analysis.rust_mod_decls.push(RustModDecl {
+                name: name.clone(),
+                explicit_path,
+                is_cfg_test,
+            });
+            analysis.defined_symbols.insert(name.clone());
+            if stripped.starts_with("pub") {
+                analysis.exported_symbols.insert(name.clone());
+            }
+            analysis.blocks.push(AstBlock {
+                start_line: block_start,
+                end_line: i + 1,
+                is_import: false,
+                is_export: stripped.starts_with("pub"),
+                is_type_only: false,
+                defined_symbols: vec![name],
+            });
+            i += 1;
+            continue;
+        }
+
+        // Top-level Rust items (`fn`, `struct`, `enum`, `trait`, `type`, `impl`, inline `mod`, etc.)
+        if let Some(cap) = item_re.captures(stripped) {
+            let kind = &cap[1];
+            let sym = cap.get(2).map(|m| m.as_str().to_string());
+            let is_pub = stripped.starts_with("pub");
+            let is_ty = matches!(kind, "struct" | "enum" | "trait" | "type");
+            if is_ty {
+                type_decls += 1;
+            } else if kind != "mod" || !is_cfg_test {
+                value_decls += 1;
+            }
+
+            let mut block_syms = Vec::new();
+            if let Some(name) = sym
+                && kind != "impl"
+            {
+                analysis.defined_symbols.insert(name.clone());
+                if is_pub {
+                    analysis.exported_symbols.insert(name.clone());
+                }
+                block_syms.push(name);
+            }
+
+            let mut end = i + 1;
+            let mut brace_depth = rust_brace_delta(stripped);
+            let mut ended_with_semi = brace_depth == 0 && stripped.ends_with(';');
+            while !ended_with_semi && end < lines.len() {
+                if brace_depth == 0 && lines[end - 1].contains('}') {
+                    break;
+                }
+                let inner = strip_go_line_comment(lines[end]);
+                brace_depth += rust_brace_delta(inner);
+                if brace_depth <= 0 && (inner.contains('}') || inner.trim().ends_with(';')) {
+                    end += 1;
+                    break;
+                }
+                end += 1;
+                if brace_depth == 0 && inner.trim().ends_with(';') {
+                    ended_with_semi = true;
+                }
+            }
+
+            analysis.blocks.push(AstBlock {
+                start_line: block_start,
+                end_line: end,
+                is_import: false,
+                is_export: is_pub,
+                is_type_only: is_ty,
+                defined_symbols: block_syms,
+            });
+            i = end;
+            continue;
+        }
+
+        i += 1;
+    }
+
+    analysis.is_mostly_types = type_decls > 0 && value_decls == 0;
+    analysis
+}
+
+fn rust_brace_delta(line: &str) -> i32 {
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escaped = false;
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    depth
+}
+
+/// Expand a Rust `use` statement (including nested brace trees like
+/// `use crate::git::{GitRepo, diff::FileDiff};`) into individual module/item paths.
+fn expand_rust_use_statement(stmt: &str) -> Vec<String> {
+    let Some(use_pos) = stmt.find("use ") else {
+        return Vec::new();
+    };
+    let body = stmt[(use_pos + 4)..].trim().trim_end_matches(';').trim();
+    let mut out = Vec::new();
+    expand_rust_use_tree("", body, &mut out);
+    out
+}
+
+fn expand_rust_use_tree(prefix: &str, expr: &str, out: &mut Vec<String>) {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        if !prefix.is_empty() {
+            out.push(prefix.to_string());
+        }
+        return;
+    }
+    if let Some(brace_start) = trimmed.find('{')
+        && let Some(brace_end) = trimmed.rfind('}')
+    {
+        let head = trimmed[..brace_start].trim().trim_end_matches("::");
+        let new_prefix = if prefix.is_empty() {
+            head.to_string()
+        } else if head.is_empty() {
+            prefix.to_string()
+        } else {
+            format!("{prefix}::{head}")
+        };
+        let inner = &trimmed[(brace_start + 1)..brace_end];
+        for item in split_top_level_commas(inner) {
+            expand_rust_use_tree(&new_prefix, item, out);
+        }
+        return;
+    }
+
+    let without_alias = trimmed
+        .split_once(" as ")
+        .map(|(left, _)| left.trim())
+        .unwrap_or(trimmed);
+    let full = if without_alias == "self" {
+        prefix.to_string()
+    } else if prefix.is_empty() {
+        without_alias.to_string()
+    } else {
+        format!("{prefix}::{without_alias}")
+    };
+    if !full.is_empty() {
+        out.push(full);
+    }
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&s[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+/// Result of grouping modified file hunks into AST-aligned change units.
+#[derive(Debug, Clone)]
+pub struct HunkGrouping {
+    pub groups: Vec<Vec<usize>>,
+    /// True when import hunks were separated so `ImportLedger` synthesizes per-slice minimal
+    /// imports on intermediate slices (final slice still uses exact raw `new_bytes`).
+    pub uses_import_ledger: bool,
+}
+
 /// Group file hunks into safe, non-overlapping AST-aligned clusters.
 ///
-/// Inspects BOTH `old_analysis` (before lines, catching deleted imports!) and `new_analysis`
-/// (after lines, catching added/edited imports!) so import mutations are never split away from
-/// code that depends on them.
-pub fn group_hunks_safely(
+/// Unlike `v0.2.0` (which aborted splitting whenever any hunk touched an import line), this
+/// function isolates import hunks from body hunks and activates `ImportLedger` when 2+ disjoint
+/// top-level body AST blocks are modified — unlocking intra-file splitting on real-world PRs!
+pub fn group_hunks_import_aware(
+    lang: Language,
     hunks: &[LineHunk],
     new_analysis: &FileAnalysis,
     old_analysis: Option<&FileAnalysis>,
-) -> Vec<Vec<usize>> {
+) -> HunkGrouping {
     if hunks.is_empty() {
-        return Vec::new();
+        return HunkGrouping {
+            groups: Vec::new(),
+            uses_import_ledger: false,
+        };
     }
     if hunks.len() == 1 || new_analysis.blocks.len() < 2 {
-        return vec![(0..hunks.len()).collect()];
+        return HunkGrouping {
+            groups: vec![(0..hunks.len()).collect()],
+            uses_import_ledger: false,
+        };
     }
 
-    for h in hunks {
+    let supports_ledger = matches!(
+        lang,
+        Language::TypeScript
+            | Language::JavaScript
+            | Language::Python
+            | Language::Go
+            | Language::Rust
+    );
+
+    let mut import_hunks = Vec::new();
+    let mut body_hunks = Vec::new();
+
+    for (idx, h) in hunks.iter().enumerate() {
         let after_end = h.after_end.max(h.after_start + 1);
-        for blk in &new_analysis.blocks {
-            if blk.is_import
-                && ranges_overlap(h.after_start, after_end, blk.start_line, blk.end_line)
-            {
-                return vec![(0..hunks.len()).collect()];
-            }
-        }
-        if let Some(old_a) = old_analysis {
+        let touches_new_import = new_analysis.blocks.iter().any(|blk| {
+            blk.is_import && ranges_overlap(h.after_start, after_end, blk.start_line, blk.end_line)
+        });
+        let touches_old_import = old_analysis.is_some_and(|old_a| {
             let before_end = h.before_end.max(h.before_start + 1);
-            for blk in &old_a.blocks {
-                if blk.is_import
+            old_a.blocks.iter().any(|blk| {
+                blk.is_import
                     && ranges_overlap(h.before_start, before_end, blk.start_line, blk.end_line)
-                {
-                    return vec![(0..hunks.len()).collect()];
-                }
-            }
+            })
+        });
+        if touches_new_import || touches_old_import {
+            import_hunks.push(idx);
+        } else {
+            body_hunks.push(idx);
         }
     }
+
+    if !import_hunks.is_empty() && (!supports_ledger || body_hunks.len() < 2) {
+        return HunkGrouping {
+            groups: vec![(0..hunks.len()).collect()],
+            uses_import_ledger: false,
+        };
+    }
+
+    let target_indices: &[usize] = &body_hunks;
 
     let mut groups: Vec<(usize, usize, usize, usize, Vec<usize>)> = Vec::new();
-    for (idx, h) in hunks.iter().enumerate() {
+    for &idx in target_indices {
+        let h = &hunks[idx];
         let h_after_end = h.after_end.max(h.after_start + 1);
         let (mut blk_start, mut blk_end) = (h.after_start, h_after_end);
         for blk in &new_analysis.blocks {
-            if ranges_overlap(h.after_start, h_after_end, blk.start_line, blk.end_line) {
+            if !blk.is_import
+                && ranges_overlap(h.after_start, h_after_end, blk.start_line, blk.end_line)
+            {
                 blk_start = blk_start.min(blk.start_line);
                 blk_end = blk_end.max(blk.end_line);
             }
@@ -899,7 +1219,68 @@ pub fn group_hunks_safely(
         groups.push((h.before_start, h.before_end, blk_start, blk_end, vec![idx]));
     }
 
-    groups.into_iter().map(|g| g.4).collect()
+    if groups.len() < 2 {
+        return HunkGrouping {
+            groups: vec![(0..hunks.len()).collect()],
+            uses_import_ledger: false,
+        };
+    }
+
+    HunkGrouping {
+        groups: groups.into_iter().map(|g| g.4).collect(),
+        uses_import_ledger: !import_hunks.is_empty(),
+    }
+}
+
+/// Partition a newly added (`FileStatus::Added`) source file exceeding `max_loc` into progressive
+/// groups of top-level non-import AST block indices (used when `--split-new-files` is active).
+pub fn split_added_file_blocks(
+    lang: Language,
+    analysis: &FileAnalysis,
+    total_lines: usize,
+    max_loc: usize,
+) -> Vec<Vec<usize>> {
+    if !matches!(
+        lang,
+        Language::TypeScript
+            | Language::JavaScript
+            | Language::Python
+            | Language::Go
+            | Language::Rust
+    ) || total_lines <= max_loc
+    {
+        return Vec::new();
+    }
+
+    let body_blocks: Vec<(usize, usize)> = analysis
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| !b.is_import)
+        .map(|(idx, b)| (idx, b.end_line.saturating_sub(b.start_line).max(1)))
+        .collect();
+    if body_blocks.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut cur: Vec<usize> = Vec::new();
+    let mut cur_lines = 0usize;
+    let target_chunk = (max_loc / 2).max(1).min(max_loc);
+
+    for (blk_idx, lines) in body_blocks {
+        if !cur.is_empty() && cur_lines + lines > target_chunk {
+            groups.push(std::mem::take(&mut cur));
+            cur_lines = 0;
+        }
+        cur.push(blk_idx);
+        cur_lines += lines;
+    }
+    if !cur.is_empty() {
+        groups.push(cur);
+    }
+
+    if groups.len() < 2 { Vec::new() } else { groups }
 }
 
 fn ranges_overlap(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> bool {

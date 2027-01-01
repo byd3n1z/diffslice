@@ -1,5 +1,6 @@
 use std::process::Command;
 
+use crate::analysis::graph::DependencyGraph;
 use crate::emit::git_stack::emit_git_stack;
 use crate::emit::{EmitMode, EmitOptions, EmitResult, shell_quote, strip_remote_prefix};
 use crate::error::{DiffSliceError, Result};
@@ -12,6 +13,7 @@ use crate::planner::partition::PlannedSlice;
 pub fn emit_glab_stack(
     repo: &GitRepo,
     range: &ResolvedRange,
+    dag: Option<&DependencyGraph>,
     slices: &[PlannedSlice],
     opts: &EmitOptions,
 ) -> Result<EmitResult> {
@@ -22,7 +24,7 @@ pub fn emit_glab_stack(
         ));
     }
 
-    let mut res = emit_git_stack(repo, range, slices, opts, EmitMode::GlabStack)?;
+    let mut res = emit_git_stack(repo, range, dag, slices, opts, EmitMode::GlabStack)?;
     let clean_base = strip_remote_prefix(&range.base_label);
     let branches: Vec<String> = res.layers.iter().filter_map(|l| l.branch.clone()).collect();
     let quoted_branches: Vec<String> = branches.iter().map(|b| shell_quote(b)).collect();

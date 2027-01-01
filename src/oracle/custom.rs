@@ -9,7 +9,7 @@ use crate::error::Result;
 use crate::oracle::python::parse_python_diagnostics;
 use crate::oracle::typescript::parse_tsc_diagnostics;
 use crate::oracle::{
-    Diagnostic, Oracle, OracleContext, OracleOutcome, Severity, normalize_diag_path,
+    Diagnostic, Oracle, OracleContext, OracleOutcome, OracleScope, Severity, normalize_diag_path,
     run_command_with_timeout, snippet, strip_ansi,
 };
 
@@ -20,14 +20,25 @@ pub struct CustomOracle {
     label: String,
     command: String,
     cwd_rel: Option<String>,
+    scope: Option<OracleScope>,
 }
 
 impl CustomOracle {
     pub fn new(label: impl Into<String>, command: String, cwd_rel: Option<String>) -> Self {
+        Self::with_scope(label, command, cwd_rel, None)
+    }
+
+    pub fn with_scope(
+        label: impl Into<String>,
+        command: String,
+        cwd_rel: Option<String>,
+        scope: Option<OracleScope>,
+    ) -> Self {
         Self {
             label: label.into(),
             command,
             cwd_rel,
+            scope,
         }
     }
 }
@@ -35,6 +46,10 @@ impl CustomOracle {
 impl Oracle for CustomOracle {
     fn name(&self) -> String {
         format!("{}: `{}`", self.label, self.command)
+    }
+
+    fn scope(&self) -> Option<&OracleScope> {
+        self.scope.as_ref()
     }
 
     fn run(&self, ctx: &OracleContext<'_>) -> Result<OracleOutcome> {
@@ -67,12 +82,16 @@ impl Oracle for CustomOracle {
             }
         }
 
-        // Reuse main repository `CARGO_TARGET_DIR` for Cargo commands unless user already set one.
+        // Reuse an isolated warm Cargo target dir for Cargo commands unless user already set one.
         if self.command.trim_start().starts_with("cargo ")
             && std::env::var_os("CARGO_TARGET_DIR").is_none()
             && ctx.repo_root.join("Cargo.toml").is_file()
         {
-            cmd.env("CARGO_TARGET_DIR", ctx.repo_root.join("target"));
+            let target_dir = std::env::var("DIFFSLICE_CARGO_TARGET_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| ctx.cargo_target_dir.to_path_buf());
+            let _ = std::fs::create_dir_all(&target_dir);
+            cmd.env("CARGO_TARGET_DIR", target_dir);
         }
 
         let oracle_name = self.name();

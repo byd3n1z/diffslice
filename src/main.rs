@@ -1,28 +1,34 @@
 use std::collections::{BTreeSet, HashMap};
+use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 
 use diffslice::analysis::ast::Language;
 use diffslice::analysis::graph::DependencyGraph;
-use diffslice::cli::{ApplyArgs, Cli, Commands, VerifyArgs};
+use diffslice::cli::{ApplyArgs, Cli, Commands, ExplainArgs, PlanFormat, VerifyArgs};
 use diffslice::config::{RepoConfig, RuntimeConfig};
 use diffslice::emit::commits::emit_commits;
 use diffslice::emit::gh_stack::emit_gh_stack;
 use diffslice::emit::git_stack::emit_git_stack;
 use diffslice::emit::glab_stack::emit_glab_stack;
+use diffslice::emit::narrative::render_github_pr_comment;
 use diffslice::emit::skill::{skill_markdown, write_agent_skills};
-use diffslice::emit::{EmitMode, EmitOptions, run_undo};
+use diffslice::emit::{EmitMode, EmitOptions, run_clean, run_undo};
 use diffslice::error::{DiffSliceError, Result};
+use diffslice::explain::{
+    ExplainFormat, build_explain_report, render_explain_dot, render_explain_mermaid,
+    render_explain_text,
+};
 use diffslice::git::diff::extract_file_diffs;
 use diffslice::git::synth::{PrefixState, verify_lossless_tree, write_prefix_tree};
 use diffslice::git::worktree::{ScratchWorktree, check_interrupted, install_ctrlc_handler};
 use diffslice::git::{GitRepo, RangeOptions};
 use diffslice::oracle::{OracleContext, Severity, count_error_signatures, select_oracles};
 use diffslice::output::{
-    PlanOutput, SavedPlan, VerifyLayerStatus, VerifyOutput, print_plan_human, print_undo_human,
-    print_verify_human,
+    PlanOutput, SavedPlan, VerifyLayerStatus, VerifyOutput, print_clean_human, print_plan_human,
+    print_undo_human, print_verify_human,
 };
 use diffslice::planner::converge::{ConvergeRequest, converge_and_verify};
 use diffslice::planner::partition::initial_partition;
@@ -50,7 +56,12 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    // Allow `init-skill --print` and `init-skill --global` to work even outside a Git repository.
+    // Allow `completions`, `init-skill --print`, and `init-skill --global` to work outside a Git repo.
+    if let Commands::Completions(ref args) = cli.command {
+        let mut cmd = Cli::command();
+        clap_complete::generate(args.shell, &mut cmd, "diffslice", &mut io::stdout());
+        return Ok(());
+    }
     if let Commands::InitSkill(ref args) = cli.command {
         if args.print {
             print!("{}", skill_markdown());
@@ -86,7 +97,7 @@ fn run(cli: Cli) -> Result<()> {
             })?;
             let file_diffs = extract_file_diffs(&repo, &range.base_tree, &range.target_tree)?;
             let changed_paths: Vec<String> = file_diffs.iter().map(|f| f.path.clone()).collect();
-            let dag = DependencyGraph::build(&repo.root, &file_diffs, &cfg);
+            let dag = DependencyGraph::build(&repo, &range, &file_diffs, &cfg);
             let initial = initial_partition(&dag, &cfg);
             let (oracles, notes) =
                 select_oracles(&repo.root, &dag.detected_languages, &changed_paths, &cfg);
@@ -128,14 +139,27 @@ fn run(cli: Cli) -> Result<()> {
                 report: &report,
                 emit: None,
             };
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&out)
-                        .map_err(|e| DiffSliceError::Environment(e.to_string()))?
-                );
+
+            let effective_fmt = if cli.json {
+                PlanFormat::Json
             } else {
-                print_plan_human(&out, false);
+                args.format.unwrap_or(PlanFormat::Text)
+            };
+
+            match effective_fmt {
+                PlanFormat::Json => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&out)
+                            .map_err(|e| DiffSliceError::Environment(e.to_string()))?
+                    );
+                }
+                PlanFormat::GithubComment => {
+                    print!("{}", render_github_pr_comment(&out, &dag));
+                }
+                PlanFormat::Text => {
+                    print_plan_human(&out, false);
+                }
             }
             Ok(())
         }
@@ -158,12 +182,91 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
 
+        Commands::Explain(args) => run_explain(&repo, repo_cfg.into_runtime(), args, cli.json),
+
+        Commands::Clean(args) => {
+            let cfg = repo_cfg.into_runtime();
+            let prefix = args.prefix.unwrap_or(cfg.branch_prefix);
+            let res = run_clean(
+                &repo,
+                &prefix,
+                args.merged,
+                args.base.as_deref(),
+                args.dry_run,
+            )?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res)
+                        .map_err(|e| DiffSliceError::Environment(e.to_string()))?
+                );
+            } else {
+                print_clean_human(&res);
+            }
+            Ok(())
+        }
+
+        Commands::Completions(_) => unreachable!("handled prior to repo discovery"),
+
         Commands::InitSkill(args) => {
             let targets = parse_targets(&args.target);
             let paths = write_agent_skills(&repo.root, &targets, args.force, false)?;
             emit_init_skill_output(&paths, cli.json)
         }
     }
+}
+
+fn run_explain(
+    repo: &GitRepo,
+    mut cfg: RuntimeConfig,
+    args: ExplainArgs,
+    json_out: bool,
+) -> Result<()> {
+    args.shared.apply_overrides(&mut cfg);
+    let range = repo.resolve_range(&RangeOptions {
+        range: args.shared.range.as_deref(),
+        uncommitted: args.shared.uncommitted,
+        staged: args.shared.staged,
+        no_untracked: args.shared.no_untracked,
+        excludes: &args.shared.excludes,
+    })?;
+    let file_diffs = extract_file_diffs(repo, &range.base_tree, &range.target_tree)?;
+    let dag = DependencyGraph::build(repo, &range, &file_diffs, &cfg);
+    let slices = initial_partition(&dag, &cfg);
+
+    let effective_fmt = if json_out {
+        ExplainFormat::Json
+    } else {
+        args.format
+    };
+
+    match effective_fmt {
+        ExplainFormat::Json => {
+            let report = build_explain_report(&dag, &slices, args.path.as_deref());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report)
+                    .map_err(|e| DiffSliceError::Environment(e.to_string()))?
+            );
+        }
+        ExplainFormat::Text => {
+            let report = build_explain_report(&dag, &slices, args.path.as_deref());
+            print!("{}", render_explain_text(&report));
+        }
+        ExplainFormat::Mermaid => {
+            print!(
+                "{}",
+                render_explain_mermaid(&dag, &slices, args.path.as_deref())
+            );
+        }
+        ExplainFormat::Dot => {
+            print!(
+                "{}",
+                render_explain_dot(&dag, &slices, args.path.as_deref())
+            );
+        }
+    }
+    Ok(())
 }
 
 fn run_apply(
@@ -192,41 +295,34 @@ fn run_apply(
     let mut trailers = cfg.trailers.clone();
     trailers.extend(args.trailers.clone());
 
-    let (range, total_files, total_units, graph_edges, report) =
-        if let Some(plan_path) = &args.from_plan {
-            load_and_resynthesize_plan(repo, plan_path, &cfg)?
-        } else {
-            let range = repo.resolve_range(&RangeOptions {
-                range: args.shared.range.as_deref(),
-                uncommitted: args.shared.uncommitted,
-                staged: args.shared.staged,
-                no_untracked: args.shared.no_untracked,
-                excludes: &args.shared.excludes,
-            })?;
-            let file_diffs = extract_file_diffs(repo, &range.base_tree, &range.target_tree)?;
-            let changed_paths: Vec<String> = file_diffs.iter().map(|f| f.path.clone()).collect();
-            let dag = DependencyGraph::build(&repo.root, &file_diffs, &cfg);
-            let initial = initial_partition(&dag, &cfg);
-            let (oracles, notes) =
-                select_oracles(&repo.root, &dag.detected_languages, &changed_paths, &cfg);
-            let report = converge_and_verify(ConvergeRequest {
-                repo,
-                range: &range,
-                file_diffs: &file_diffs,
-                dag: &dag,
-                initial_slices: initial,
-                oracles: &oracles,
-                notes,
-                cfg: &cfg,
-            })?;
-            (
-                range,
-                file_diffs.len(),
-                dag.units.len(),
-                dag.edge_count,
-                report,
-            )
-        };
+    let (range, total_files, dag, report) = if let Some(plan_path) = &args.from_plan {
+        load_and_resynthesize_plan(repo, plan_path, &cfg)?
+    } else {
+        let range = repo.resolve_range(&RangeOptions {
+            range: args.shared.range.as_deref(),
+            uncommitted: args.shared.uncommitted,
+            staged: args.shared.staged,
+            no_untracked: args.shared.no_untracked,
+            excludes: &args.shared.excludes,
+        })?;
+        let file_diffs = extract_file_diffs(repo, &range.base_tree, &range.target_tree)?;
+        let changed_paths: Vec<String> = file_diffs.iter().map(|f| f.path.clone()).collect();
+        let dag = DependencyGraph::build(repo, &range, &file_diffs, &cfg);
+        let initial = initial_partition(&dag, &cfg);
+        let (oracles, notes) =
+            select_oracles(&repo.root, &dag.detected_languages, &changed_paths, &cfg);
+        let report = converge_and_verify(ConvergeRequest {
+            repo,
+            range: &range,
+            file_diffs: &file_diffs,
+            dag: &dag,
+            initial_slices: initial,
+            oracles: &oracles,
+            notes,
+            cfg: &cfg,
+        })?;
+        (range, file_diffs.len(), dag, report)
+    };
 
     let emit_opts = EmitOptions {
         prefix: prefix.clone(),
@@ -244,25 +340,39 @@ fn run_apply(
     };
 
     let emit_res = match args.emit {
-        EmitMode::GitStack => {
-            emit_git_stack(repo, &range, &report.slices, &emit_opts, EmitMode::GitStack)?
+        EmitMode::GitStack => emit_git_stack(
+            repo,
+            &range,
+            Some(&dag),
+            &report.slices,
+            &emit_opts,
+            EmitMode::GitStack,
+        )?,
+        EmitMode::GlabStack => {
+            emit_glab_stack(repo, &range, Some(&dag), &report.slices, &emit_opts)?
         }
-        EmitMode::GlabStack => emit_glab_stack(repo, &range, &report.slices, &emit_opts)?,
         EmitMode::Commits => {
             let branch = args
                 .branch
                 .clone()
                 .unwrap_or_else(|| format!("{}/stacked", prefix.trim_end_matches('/')));
-            emit_commits(repo, &range, &report.slices, &branch, &emit_opts)?
+            emit_commits(
+                repo,
+                &range,
+                Some(&dag),
+                &report.slices,
+                &branch,
+                &emit_opts,
+            )?
         }
-        EmitMode::GhStack => emit_gh_stack(repo, &range, &report.slices, &emit_opts)?,
+        EmitMode::GhStack => emit_gh_stack(repo, &range, Some(&dag), &report.slices, &emit_opts)?,
     };
 
     let out = PlanOutput {
         range: &range,
         total_files,
-        total_units,
-        graph_edges,
+        total_units: dag.units.len(),
+        graph_edges: dag.edge_count,
         report: &report,
         emit: Some(&emit_res),
     };
@@ -288,8 +398,7 @@ fn load_and_resynthesize_plan(
 ) -> Result<(
     diffslice::git::ResolvedRange,
     usize,
-    usize,
-    usize,
+    DependencyGraph,
     diffslice::planner::converge::ConvergenceReport,
 )> {
     let raw = std::fs::read_to_string(plan_path)?;
@@ -303,7 +412,7 @@ fn load_and_resynthesize_plan(
     // Re-extract diffs & DAG so even if the user edited unit assignments or titles in the plan
     // JSON, every prefix tree SHA is freshly computed and strictly verified lossless!
     let file_diffs = extract_file_diffs(repo, &saved.range.base_tree, &saved.range.target_tree)?;
-    let dag = DependencyGraph::build(&repo.root, &file_diffs, cfg);
+    let dag = DependencyGraph::build(repo, &saved.range, &file_diffs, cfg);
 
     let mut cumulative = Vec::new();
     let mut last_tree = saved.range.base_tree.clone();
@@ -318,7 +427,13 @@ fn load_and_resynthesize_plan(
             }
         }
         cumulative.extend_from_slice(&slice.unit_ids);
-        let state = PrefixState::build(&file_diffs, &dag.units, &cumulative);
+        let state = PrefixState::build(
+            &file_diffs,
+            &dag.units,
+            &dag.analyses,
+            &dag.old_analyses,
+            &cumulative,
+        );
         let tree_sha = write_prefix_tree(repo, &saved.range.base_tree, &state)?;
         slice.tree_sha = Some(tree_sha.clone());
         last_tree = tree_sha;
@@ -327,13 +442,7 @@ fn load_and_resynthesize_plan(
     verify_lossless_tree(&last_tree, &saved.range.target_tree)?;
     saved.report.lossless_verified = true;
 
-    Ok((
-        saved.range,
-        file_diffs.len(),
-        dag.units.len(),
-        dag.edge_count,
-        saved.report,
-    ))
+    Ok((saved.range, file_diffs.len(), dag, saved.report))
 }
 
 fn validate_apply_flags(args: &ApplyArgs) -> Result<()> {
@@ -402,6 +511,7 @@ fn run_verify(
     let wt = ScratchWorktree::create(repo, &top_commit, &cfg.link_paths)?;
     let root_venv = wt.root_venv_dir();
     let pycache_dir = wt.pycache_dir().to_path_buf();
+    let cargo_target_dir = repo.git_dir.join("diffslice").join("cargo-target");
 
     // Baseline on top layer.
     let mut baseline_counts: HashMap<String, usize> = HashMap::new();
@@ -414,6 +524,7 @@ fn run_verify(
             repo_root: &repo.root,
             root_venv: root_venv.as_deref(),
             pycache_dir: &pycache_dir,
+            cargo_target_dir: &cargo_target_dir,
             timeout_secs: cfg.oracle_timeout_secs,
         };
         let outcome = oracle.run(&ctx)?;
@@ -471,6 +582,7 @@ fn run_verify(
                 repo_root: &repo.root,
                 root_venv: root_venv.as_deref(),
                 pycache_dir: &pycache_dir,
+                cargo_target_dir: &cargo_target_dir,
                 timeout_secs: cfg.oracle_timeout_secs,
             };
             let outcome = oracle.run(&ctx)?;

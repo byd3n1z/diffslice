@@ -1,15 +1,21 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use petgraph::graph::{DiGraph, NodeIndex};
 use serde::{Deserialize, Serialize};
 
-use crate::analysis::ast::{FileAnalysis, Language, analyze_source, group_hunks_safely};
+use crate::analysis::ast::{
+    FileAnalysis, Language, analyze_source, group_hunks_import_aware, split_added_file_blocks,
+};
 use crate::analysis::go_resolver::GoResolver;
+use crate::analysis::imports::extract_referenced_identifiers;
 use crate::analysis::py_resolver::PyResolver;
+use crate::analysis::rust_resolver::RustResolver;
 use crate::analysis::ts_resolver::TsResolver;
-use crate::config::RuntimeConfig;
-use crate::git::diff::{FileDiff, FileStatus};
+use crate::analysis::workspace::WorkspaceMap;
+use crate::config::{RuntimeConfig, path_matches_rule_pattern};
+use crate::git::diff::{FileDiff, FileStatus, split_lines_exact};
+use crate::git::{GitRepo, ResolvedRange};
 
 /// Architectural layer used for clean, human-readable slice ordering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -42,18 +48,42 @@ impl Layer {
 #[serde(rename_all = "snake_case")]
 pub enum EdgeKind {
     Import,
+    BarrelBridge,
+    RustModDecl,
     ConfigFirst,
     MigrationOrder,
     DeleteOrder,
     RenameLink,
     InFileOrder,
+    InFileSymbol,
     SamePackage,
     TestTarget,
     ConftestFixture,
+    RuleGroup,
 }
 
-/// Atomic schedulable unit of change (usually a file, or an AST-isolated block group inside a
-/// modified file).
+impl EdgeKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Import => "import",
+            Self::BarrelBridge => "barrel-reexport",
+            Self::RustModDecl => "rust-mod",
+            Self::ConfigFirst => "config-manifest",
+            Self::MigrationOrder => "migration-chain",
+            Self::DeleteOrder => "delete-order",
+            Self::RenameLink => "rename-link",
+            Self::InFileOrder => "in-file-order",
+            Self::InFileSymbol => "in-file-symbol",
+            Self::SamePackage => "same-go-package",
+            Self::TestTarget => "test-target",
+            Self::ConftestFixture => "conftest-fixture",
+            Self::RuleGroup => "config-rule",
+        }
+    }
+}
+
+/// Atomic schedulable unit of change (usually a file, an AST-isolated block group inside a
+/// modified file, or a progressive AST chunk of a newly added file under `--split-new-files`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangeUnit {
     pub id: usize,
@@ -62,6 +92,10 @@ pub struct ChangeUnit {
     pub language: Language,
     pub layer: Layer,
     pub hunk_indices: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_block_indices: Vec<usize>,
+    #[serde(default)]
+    pub uses_import_ledger: bool,
     pub added_lines: usize,
     pub removed_lines: usize,
     pub defined_symbols: BTreeSet<String>,
@@ -80,25 +114,81 @@ impl ChangeUnit {
 /// (i.e., `B` depends on `A`).
 pub struct DependencyGraph {
     pub units: Vec<ChangeUnit>,
+    pub analyses: Vec<FileAnalysis>,
+    pub old_analyses: Vec<Option<FileAnalysis>>,
     pub graph: DiGraph<usize, EdgeKind>,
     pub node_map: Vec<NodeIndex>,
+    pub edge_reasons: BTreeMap<(usize, usize), String>,
     pub edge_count: usize,
     pub detected_languages: BTreeSet<Language>,
 }
 
 impl DependencyGraph {
-    pub fn build(repo_root: &Path, file_diffs: &[FileDiff], cfg: &RuntimeConfig) -> Self {
+    pub fn build(
+        repo: &GitRepo,
+        range: &ResolvedRange,
+        file_diffs: &[FileDiff],
+        cfg: &RuntimeConfig,
+    ) -> Self {
         let mut known_paths: HashSet<String> = HashSet::new();
+        let mut target_overlays: HashMap<String, Option<Vec<u8>>> = HashMap::new();
+        let mut base_overlays: HashMap<String, Option<Vec<u8>>> = HashMap::new();
+
         for fd in file_diffs {
             known_paths.insert(fd.path.clone());
-            if let FileStatus::Renamed { old_path } | FileStatus::Copied { old_path } = &fd.status {
-                known_paths.insert(old_path.clone());
+            match &fd.status {
+                FileStatus::Deleted => {
+                    target_overlays.insert(fd.path.clone(), None);
+                    if let Some(b) = &fd.old_bytes {
+                        base_overlays.insert(fd.path.clone(), Some(b.clone()));
+                    }
+                }
+                FileStatus::Renamed { old_path } => {
+                    known_paths.insert(old_path.clone());
+                    target_overlays.insert(old_path.clone(), None);
+                    if let Some(b) = &fd.new_bytes {
+                        target_overlays.insert(fd.path.clone(), Some(b.clone()));
+                    }
+                    if let Some(b) = &fd.old_bytes {
+                        base_overlays.insert(old_path.clone(), Some(b.clone()));
+                    }
+                    base_overlays.insert(fd.path.clone(), None);
+                }
+                FileStatus::Added => {
+                    if let Some(b) = &fd.new_bytes {
+                        target_overlays.insert(fd.path.clone(), Some(b.clone()));
+                    }
+                    base_overlays.insert(fd.path.clone(), None);
+                }
+                _ => {
+                    if let Some(b) = &fd.new_bytes {
+                        target_overlays.insert(fd.path.clone(), Some(b.clone()));
+                    }
+                    if let Some(b) = &fd.old_bytes {
+                        base_overlays.insert(fd.path.clone(), Some(b.clone()));
+                    }
+                }
             }
         }
 
-        let ts_resolver = TsResolver::new(repo_root, known_paths.clone());
-        let py_resolver = PyResolver::new(repo_root, known_paths.clone(), &cfg.python_roots);
-        let go_resolver = GoResolver::new(repo_root, &known_paths);
+        let workspace_map = WorkspaceMap::discover(&repo.root);
+        let target_ts_resolver = TsResolver::new(
+            repo,
+            &range.target_tree,
+            target_overlays,
+            known_paths.clone(),
+            workspace_map.clone(),
+        );
+        let base_ts_resolver = TsResolver::new(
+            repo,
+            &range.base_tree,
+            base_overlays,
+            known_paths.clone(),
+            workspace_map,
+        );
+        let py_resolver = PyResolver::new(&repo.root, known_paths.clone(), &cfg.python_roots);
+        let go_resolver = GoResolver::new(&repo.root, &known_paths);
+        let rust_resolver = RustResolver::new(&repo.root, known_paths.clone());
 
         let mut analyses: Vec<FileAnalysis> = Vec::with_capacity(file_diffs.len());
         let mut old_analyses: Vec<Option<FileAnalysis>> = Vec::with_capacity(file_diffs.len());
@@ -112,7 +202,7 @@ impl DependencyGraph {
             let text = fd.new_text().or_else(|| fd.old_text()).unwrap_or("");
             analyses.push(analyze_source(&fd.path, text));
 
-            let old_a = if matches!(fd.status, FileStatus::Modified) {
+            let old_a = if !matches!(fd.status, FileStatus::Added) {
                 fd.old_text().map(|t| analyze_source(&fd.path, t))
             } else {
                 None
@@ -120,31 +210,97 @@ impl DependencyGraph {
             old_analyses.push(old_a);
         }
 
-        // 1. Construct ChangeUnits (file-level or safe AST-isolated multi-unit for modified files).
+        // 1. Construct ChangeUnits (import-aware intra-file splitting + optional `--split-new-files`).
         let mut units = Vec::new();
         let mut path_to_units: HashMap<String, Vec<usize>> = HashMap::new();
         let mut old_path_to_units: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut unit_referenced_idents: Vec<BTreeSet<String>> = Vec::new();
 
         for (file_idx, fd) in file_diffs.iter().enumerate() {
             let lang = Language::from_path(&fd.path);
             let analysis = &analyses[file_idx];
-            let layer = classify_layer(&fd.path, analysis);
+            let mut layer = classify_layer(&fd.path, analysis);
+            // Honor declarative `.diffslice.toml` `[[rules]]` layer overrides.
+            for rule in &cfg.rules {
+                if let Some(override_layer) = rule.layer
+                    && rule
+                        .paths
+                        .iter()
+                        .any(|pat| path_matches_rule_pattern(&fd.path, pat))
+                {
+                    layer = override_layer;
+                    break;
+                }
+            }
             let is_delete = matches!(fd.status, FileStatus::Deleted);
+            let mut file_unit_ids = Vec::new();
 
-            let groups = if matches!(fd.status, FileStatus::Modified) && !fd.is_binary {
-                group_hunks_safely(&fd.hunks, analysis, old_analyses[file_idx].as_ref())
+            if cfg.split_new_files
+                && matches!(fd.status, FileStatus::Added)
+                && !fd.is_binary
+                && let Some(new_text) = fd.new_text()
+            {
+                let lines = split_lines_exact(new_text);
+                let added_groups =
+                    split_added_file_blocks(lang, analysis, lines.len(), cfg.max_loc);
+                if added_groups.len() > 1 {
+                    for blk_indices in added_groups {
+                        let mut added = 0usize;
+                        let mut syms = BTreeSet::new();
+                        let mut chunk_text = String::new();
+                        for &bi in &blk_indices {
+                            if let Some(b) = analysis.blocks.get(bi) {
+                                let s = b.start_line.min(lines.len());
+                                let e = b.end_line.min(lines.len());
+                                added += e.saturating_sub(s);
+                                for line in &lines[s..e] {
+                                    chunk_text.push_str(line);
+                                }
+                                for sym in &b.defined_symbols {
+                                    syms.insert(sym.clone());
+                                }
+                            }
+                        }
+                        let refs = extract_referenced_identifiers(lang, &chunk_text);
+                        let id = units.len();
+                        units.push(ChangeUnit {
+                            id,
+                            file_idx,
+                            path: fd.path.clone(),
+                            language: lang,
+                            layer,
+                            hunk_indices: Vec::new(),
+                            added_block_indices: blk_indices,
+                            uses_import_ledger: true,
+                            added_lines: added.max(1),
+                            removed_lines: 0,
+                            defined_symbols: syms,
+                            is_delete: false,
+                        });
+                        unit_referenced_idents.push(refs);
+                        file_unit_ids.push(id);
+                    }
+                    path_to_units.insert(fd.path.clone(), file_unit_ids);
+                    continue;
+                }
+            }
+
+            let grouping = if matches!(fd.status, FileStatus::Modified) && !fd.is_binary {
+                group_hunks_import_aware(lang, &fd.hunks, analysis, old_analyses[file_idx].as_ref())
             } else {
-                vec![(0..fd.hunks.len()).collect()]
+                crate::analysis::ast::HunkGrouping {
+                    groups: vec![(0..fd.hunks.len()).collect()],
+                    uses_import_ledger: false,
+                }
             };
 
-            let groups = if groups.is_empty() {
+            let groups = if grouping.groups.is_empty() {
                 vec![Vec::new()]
             } else {
-                groups
+                grouping.groups
             };
-
             let multi_unit = groups.len() > 1;
-            let mut file_unit_ids = Vec::new();
+            let new_lines = fd.new_text().map(split_lines_exact).unwrap_or_default();
 
             for hunk_indices in groups {
                 let (added_lines, removed_lines) = if !multi_unit {
@@ -167,6 +323,22 @@ impl DependencyGraph {
                     collect_symbols_for_hunks(fd, &hunk_indices, analysis)
                 };
 
+                let refs = if multi_unit {
+                    let mut snippet = String::new();
+                    for &hi in &hunk_indices {
+                        if let Some(h) = fd.hunks.get(hi) {
+                            let s = h.after_start.min(new_lines.len());
+                            let e = h.after_end.min(new_lines.len());
+                            for line in &new_lines[s..e] {
+                                snippet.push_str(line);
+                            }
+                        }
+                    }
+                    extract_referenced_identifiers(lang, &snippet)
+                } else {
+                    BTreeSet::new()
+                };
+
                 let id = units.len();
                 units.push(ChangeUnit {
                     id,
@@ -175,11 +347,14 @@ impl DependencyGraph {
                     language: lang,
                     layer,
                     hunk_indices,
+                    added_block_indices: Vec::new(),
+                    uses_import_ledger: multi_unit && grouping.uses_import_ledger,
                     added_lines,
                     removed_lines,
                     defined_symbols,
                     is_delete,
                 });
+                unit_referenced_idents.push(refs);
                 file_unit_ids.push(id);
             }
 
@@ -189,18 +364,23 @@ impl DependencyGraph {
             }
         }
 
-        // 2. Build petgraph DAG.
+        // 2. Build petgraph DAG + human-readable edge reasons (for `explain` & PR narratives).
         let mut graph = DiGraph::<usize, EdgeKind>::with_capacity(units.len(), units.len() * 2);
         let node_map: Vec<NodeIndex> = (0..units.len()).map(|id| graph.add_node(id)).collect();
         let mut seen_edges: HashSet<(usize, usize)> = HashSet::new();
+        let mut edge_reasons: BTreeMap<(usize, usize), String> = BTreeMap::new();
 
-        let mut add_edge = |from: usize, to: usize, kind: EdgeKind| {
+        let mut add_edge = |from: usize, to: usize, kind: EdgeKind, reason: String| {
             if from != to && seen_edges.insert((from, to)) {
                 graph.add_edge(node_map[from], node_map[to], kind);
+                edge_reasons.insert((from, to), reason);
             }
         };
 
-        // 2a. Import & re-export dependency edges (`provider -> importer`) for TS/JS, Python, Go.
+        // Lazy cache for 1-hop unchanged barrel files (`index.ts`, `__init__.py`, `mod.rs`).
+        let mut barrel_cache: HashMap<String, Vec<String>> = HashMap::new();
+
+        // 2a. Import, re-export, Rust `mod`, and 1-hop unchanged barrel bridge edges.
         for (file_idx, fd) in file_diffs.iter().enumerate() {
             let Some(importer_units) = path_to_units.get(&fd.path) else {
                 continue;
@@ -208,14 +388,49 @@ impl DependencyGraph {
             let lang = Language::from_path(&fd.path);
             let analysis = &analyses[file_idx];
 
+            // Rust `mod child;` declarations: `child.rs` MUST exist when `mod child;` is added!
+            if lang == Language::Rust {
+                for decl in &analysis.rust_mod_decls {
+                    if let Some(child_path) = rust_resolver.resolve_mod_decl(&fd.path, decl)
+                        && let Some(child_units) = path_to_units.get(&child_path)
+                    {
+                        for &cu in child_units {
+                            for &pu in importer_units {
+                                if units[cu].is_delete {
+                                    add_edge(
+                                        pu,
+                                        cu,
+                                        EdgeKind::DeleteOrder,
+                                        format!(
+                                            "remove `mod {};` before deleting {child_path}",
+                                            decl.name
+                                        ),
+                                    );
+                                } else {
+                                    add_edge(
+                                        cu,
+                                        pu,
+                                        EdgeKind::RustModDecl,
+                                        format!("`mod {};` declares {child_path}", decl.name),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             for imp in &analysis.imports {
                 let target_paths: Vec<String> = match lang {
-                    Language::TypeScript | Language::JavaScript => ts_resolver
-                        .resolve(&fd.path, &imp.specifier)
-                        .into_iter()
-                        .collect(),
+                    Language::TypeScript | Language::JavaScript => {
+                        target_ts_resolver.resolve(&fd.path, &imp.specifier)
+                    }
                     Language::Python => py_resolver.resolve(&fd.path, imp),
                     Language::Go => go_resolver.resolve(&imp.specifier),
+                    Language::Rust => rust_resolver
+                        .resolve_use(&fd.path, &imp.specifier)
+                        .into_iter()
+                        .collect(),
                     _ => Vec::new(),
                 };
 
@@ -224,9 +439,57 @@ impl DependencyGraph {
                         for &prov in provider_units {
                             for &imp_u in importer_units {
                                 if units[prov].is_delete {
-                                    add_edge(imp_u, prov, EdgeKind::DeleteOrder);
+                                    add_edge(
+                                        imp_u,
+                                        prov,
+                                        EdgeKind::DeleteOrder,
+                                        format!(
+                                            "cleanup import `{}` before deleting {target_path}",
+                                            imp.specifier
+                                        ),
+                                    );
                                 } else {
-                                    add_edge(prov, imp_u, EdgeKind::Import);
+                                    add_edge(
+                                        prov,
+                                        imp_u,
+                                        EdgeKind::Import,
+                                        format!("imports `{}` -> {target_path}", imp.specifier),
+                                    );
+                                }
+                            }
+                        }
+                    } else if is_barrel_filename(&target_path) {
+                        // 1-hop unchanged barrel bridge: read `target_path` from `target_tree`
+                        // once and bridge any modified re-exported target into this importer!
+                        let bridged = barrel_cache
+                            .entry(target_path.clone())
+                            .or_insert_with(|| {
+                                resolve_unchanged_barrel_targets(
+                                    repo,
+                                    &range.target_tree,
+                                    &target_path,
+                                    &target_ts_resolver,
+                                    &py_resolver,
+                                    &rust_resolver,
+                                )
+                            })
+                            .clone();
+                        for b_target in bridged {
+                            if let Some(provider_units) = path_to_units.get(&b_target) {
+                                for &prov in provider_units {
+                                    for &imp_u in importer_units {
+                                        if !units[prov].is_delete {
+                                            add_edge(
+                                                prov,
+                                                imp_u,
+                                                EdgeKind::BarrelBridge,
+                                                format!(
+                                                    "imports `{}` via barrel {target_path} -> {b_target}",
+                                                    imp.specifier
+                                                ),
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -234,20 +497,45 @@ impl DependencyGraph {
                 }
             }
 
-            if let Some(old_text) = fd.old_text()
+            // Old imports (deleted or renamed targets resolved against `base_tree`!).
+            if let Some(old_analysis) = &old_analyses[file_idx]
                 && !matches!(fd.status, FileStatus::Deleted)
             {
-                let old_analysis = old_analyses[file_idx]
-                    .clone()
-                    .unwrap_or_else(|| analyze_source(&fd.path, old_text));
+                if lang == Language::Rust {
+                    for decl in &old_analysis.rust_mod_decls {
+                        if let Some(child_path) = rust_resolver.resolve_mod_decl(&fd.path, decl)
+                            && let Some(del_units) = path_to_units.get(&child_path)
+                        {
+                            for &du in del_units {
+                                if units[du].is_delete {
+                                    for &pu in importer_units {
+                                        add_edge(
+                                            pu,
+                                            du,
+                                            EdgeKind::DeleteOrder,
+                                            format!(
+                                                "removed `mod {};` before deleting {child_path}",
+                                                decl.name
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 for imp in &old_analysis.imports {
                     let old_targets: Vec<String> = match lang {
-                        Language::TypeScript | Language::JavaScript => ts_resolver
-                            .resolve(&fd.path, &imp.specifier)
-                            .into_iter()
-                            .collect(),
+                        Language::TypeScript | Language::JavaScript => {
+                            base_ts_resolver.resolve(&fd.path, &imp.specifier)
+                        }
                         Language::Python => py_resolver.resolve(&fd.path, imp),
                         Language::Go => go_resolver.resolve(&imp.specifier),
+                        Language::Rust => rust_resolver
+                            .resolve_use(&fd.path, &imp.specifier)
+                            .into_iter()
+                            .collect(),
                         _ => Vec::new(),
                     };
                     for target in old_targets {
@@ -255,7 +543,15 @@ impl DependencyGraph {
                             for &du in del_units {
                                 if units[du].is_delete {
                                     for &imp_u in importer_units {
-                                        add_edge(imp_u, du, EdgeKind::DeleteOrder);
+                                        add_edge(
+                                            imp_u,
+                                            du,
+                                            EdgeKind::DeleteOrder,
+                                            format!(
+                                                "removed old import `{}` before deleting {target}",
+                                                imp.specifier
+                                            ),
+                                        );
                                     }
                                 }
                             }
@@ -263,7 +559,15 @@ impl DependencyGraph {
                         if let Some(ren_units) = old_path_to_units.get(&target) {
                             for &ru in ren_units {
                                 for &imp_u in importer_units {
-                                    add_edge(ru, imp_u, EdgeKind::RenameLink);
+                                    add_edge(
+                                        ru,
+                                        imp_u,
+                                        EdgeKind::RenameLink,
+                                        format!(
+                                            "renamed {target} referenced by `{}`",
+                                            imp.specifier
+                                        ),
+                                    );
                                 }
                             }
                         }
@@ -272,8 +576,7 @@ impl DependencyGraph {
             }
         }
 
-        // 2b. Go intra-package coupling: sibling `.go` files in the same package directory compile
-        //     together and share unexported symbols; bind them so they don't split mid-package.
+        // 2b. Go intra-package coupling.
         for pkg_files in go_resolver.package_groups() {
             let pkg_unit_ids: Vec<usize> = pkg_files
                 .iter()
@@ -282,13 +585,22 @@ impl DependencyGraph {
                 .copied()
                 .collect();
             for pair in pkg_unit_ids.windows(2) {
-                add_edge(pair[0], pair[1], EdgeKind::SamePackage);
-                add_edge(pair[1], pair[0], EdgeKind::SamePackage);
+                add_edge(
+                    pair[0],
+                    pair[1],
+                    EdgeKind::SamePackage,
+                    "sibling Go package files".to_string(),
+                );
+                add_edge(
+                    pair[1],
+                    pair[0],
+                    EdgeKind::SamePackage,
+                    "sibling Go package files".to_string(),
+                );
             }
         }
 
-        // 2c. Alembic & Django database migration chains (`parent_migration -> child_migration`),
-        //     plus ordering migrations before ORM models/core queries.
+        // 2c. Alembic & Django database migration chains.
         let mut alembic_rev_to_units: HashMap<String, Vec<usize>> = HashMap::new();
         let mut django_mig_to_units: HashMap<(String, String), Vec<usize>> = HashMap::new();
         for (file_idx, fd) in file_diffs.iter().enumerate() {
@@ -316,7 +628,12 @@ impl DependencyGraph {
                 if let Some(parent_ids) = alembic_rev_to_units.get(down) {
                     for &p in parent_ids {
                         for &c in child_ids {
-                            add_edge(p, c, EdgeKind::MigrationOrder);
+                            add_edge(
+                                p,
+                                c,
+                                EdgeKind::MigrationOrder,
+                                format!("Alembic `down_revision = '{down}'`"),
+                            );
                         }
                     }
                 }
@@ -325,15 +642,19 @@ impl DependencyGraph {
                 if let Some(parent_ids) = django_mig_to_units.get(dep) {
                     for &p in parent_ids {
                         for &c in child_ids {
-                            add_edge(p, c, EdgeKind::MigrationOrder);
+                            add_edge(
+                                p,
+                                c,
+                                EdgeKind::MigrationOrder,
+                                format!("Django migration dependency ({}, {})", dep.0, dep.1),
+                            );
                         }
                     }
                 }
             }
         }
 
-        // 2d. Strict `ConfigFirst` ONLY for true build/dependency/compiler manifests (not Helm,
-        //     OpenAPI, CI workflows, i18n JSON, or `testdata/`!).
+        // 2d. Strict `ConfigFirst` ONLY for true build/dependency/compiler manifests.
         let manifest_units: Vec<usize> = units
             .iter()
             .filter(|u| u.layer == Layer::Config && is_build_manifest(&u.path))
@@ -344,14 +665,19 @@ impl DependencyGraph {
                 if u.layer != Layer::Config && u.layer != Layer::Docs {
                     for &cfg_u in &manifest_units {
                         if shares_workspace_scope(&units[cfg_u].path, &u.path) {
-                            add_edge(cfg_u, u.id, EdgeKind::ConfigFirst);
+                            add_edge(
+                                cfg_u,
+                                u.id,
+                                EdgeKind::ConfigFirst,
+                                format!("build manifest {}", units[cfg_u].path),
+                            );
                         }
                     }
                 }
             }
         }
 
-        // 2e. `conftest.py` -> all `test_*.py` / `*_test.py` in its directory subtree.
+        // 2e. `conftest.py` -> subtree Python tests.
         let conftest_units: Vec<(usize, String)> = units
             .iter()
             .filter(|u| {
@@ -374,14 +700,18 @@ impl DependencyGraph {
                     let under_subtree =
                         cf_dir.is_empty() || u.path.starts_with(&format!("{cf_dir}/"));
                     if under_subtree {
-                        add_edge(*cf_id, u.id, EdgeKind::ConftestFixture);
+                        add_edge(
+                            *cf_id,
+                            u.id,
+                            EdgeKind::ConftestFixture,
+                            format!("pytest fixture provider {}", units[*cf_id].path),
+                        );
                     }
                 }
             }
         }
 
-        // 2f. Scoped test-to-source matching (same directory, sibling `__tests__/`, or matching
-        //     relative package path — NEVER bare basename matching across unrelated workspaces!).
+        // 2f. Scoped test-to-source matching.
         for u in &units {
             if u.layer == Layer::Tests
                 && let Some(stem) = test_target_stem(&u.path)
@@ -391,35 +721,102 @@ impl DependencyGraph {
                         && !cand.is_delete
                         && test_matches_source_scoped(&u.path, &cand.path, &stem)
                     {
-                        add_edge(cand.id, u.id, EdgeKind::TestTarget);
+                        add_edge(
+                            cand.id,
+                            u.id,
+                            EdgeKind::TestTarget,
+                            format!("tests source module {}", cand.path),
+                        );
                         if cfg.colocate_tests {
-                            add_edge(u.id, cand.id, EdgeKind::TestTarget);
+                            add_edge(
+                                u.id,
+                                cand.id,
+                                EdgeKind::TestTarget,
+                                format!("colocated test {}", u.path),
+                            );
                         }
                     }
                 }
             }
         }
 
-        // 2g. Preserve top-to-bottom declaration order for split units inside the same file.
+        // 2g. Intra-file ordering & intra-file symbol edges (`InFileSymbol` / `InFileOrder`).
         for file_units in path_to_units.values() {
             if file_units.len() > 1 {
                 for pair in file_units.windows(2) {
-                    add_edge(pair[0], pair[1], EdgeKind::InFileOrder);
+                    add_edge(
+                        pair[0],
+                        pair[1],
+                        EdgeKind::InFileOrder,
+                        "declaration order within file".to_string(),
+                    );
                 }
+                // Check cross-unit symbol references inside the same split file.
+                for &u_a in file_units {
+                    for &u_b in file_units {
+                        if u_a != u_b {
+                            let refs_b = &unit_referenced_idents[u_b];
+                            if let Some(shared_sym) = units[u_a]
+                                .defined_symbols
+                                .iter()
+                                .find(|sym| refs_b.contains(*sym))
+                            {
+                                add_edge(
+                                    u_a,
+                                    u_b,
+                                    EdgeKind::InFileSymbol,
+                                    format!("references in-file symbol `{shared_sym}`"),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2h. Declarative `.diffslice.toml` `[[rules]]` grouping edges (`group_together = true`).
+        for rule in &cfg.rules {
+            if !rule.group_together {
+                continue;
+            }
+            let matched: Vec<usize> = units
+                .iter()
+                .filter(|u| {
+                    rule.paths
+                        .iter()
+                        .any(|pat| path_matches_rule_pattern(&u.path, pat))
+                })
+                .map(|u| u.id)
+                .collect();
+            for pair in matched.windows(2) {
+                add_edge(
+                    pair[0],
+                    pair[1],
+                    EdgeKind::RuleGroup,
+                    format!("rule `{}` (group_together)", rule.name),
+                );
+                add_edge(
+                    pair[1],
+                    pair[0],
+                    EdgeKind::RuleGroup,
+                    format!("rule `{}` (group_together)", rule.name),
+                );
             }
         }
 
         let edge_count = graph.edge_count();
         Self {
             units,
+            analyses,
+            old_analyses,
             graph,
             node_map,
+            edge_reasons,
             edge_count,
             detected_languages,
         }
     }
 
-    /// Direct dependencies of `unit_id` (units that must precede or co-locate with `unit_id`).
     pub fn predecessors(&self, unit_id: usize) -> Vec<usize> {
         self.graph
             .neighbors_directed(self.node_map[unit_id], petgraph::Direction::Incoming)
@@ -427,13 +824,81 @@ impl DependencyGraph {
             .collect()
     }
 
-    /// Direct dependents of `unit_id` (units that depend on `unit_id`).
     pub fn successors(&self, unit_id: usize) -> Vec<usize> {
         self.graph
             .neighbors_directed(self.node_map[unit_id], petgraph::Direction::Outgoing)
             .map(|n| self.graph[n])
             .collect()
     }
+
+    pub fn edge_kind_between(&self, from: usize, to: usize) -> Option<EdgeKind> {
+        self.graph
+            .find_edge(self.node_map[from], self.node_map[to])
+            .map(|e| self.graph[e])
+    }
+}
+
+fn is_barrel_filename(path: &str) -> bool {
+    let name = Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    matches!(
+        name,
+        "index.ts"
+            | "index.tsx"
+            | "index.js"
+            | "index.jsx"
+            | "index.mts"
+            | "__init__.py"
+            | "mod.rs"
+            | "lib.rs"
+    )
+}
+
+fn resolve_unchanged_barrel_targets(
+    repo: &GitRepo,
+    tree_sha: &str,
+    barrel_path: &str,
+    ts_resolver: &TsResolver,
+    py_resolver: &PyResolver,
+    rust_resolver: &RustResolver,
+) -> Vec<String> {
+    let spec = format!("{tree_sha}:{barrel_path}");
+    let Ok(out) = repo.git_readonly(&["cat-file", "-p", &spec]) else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let Ok(text) = std::str::from_utf8(&out.stdout) else {
+        return Vec::new();
+    };
+    let analysis = analyze_source(barrel_path, text);
+    let lang = Language::from_path(barrel_path);
+    let mut targets = Vec::new();
+    for imp in &analysis.imports {
+        if !imp.is_reexport {
+            continue;
+        }
+        let resolved: Vec<String> = match lang {
+            Language::TypeScript | Language::JavaScript => {
+                ts_resolver.resolve(barrel_path, &imp.specifier)
+            }
+            Language::Python => py_resolver.resolve(barrel_path, imp),
+            Language::Rust => rust_resolver
+                .resolve_use(barrel_path, &imp.specifier)
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        };
+        for r in resolved {
+            if !targets.contains(&r) {
+                targets.push(r);
+            }
+        }
+    }
+    targets
 }
 
 fn collect_symbols_for_hunks(
@@ -502,12 +967,10 @@ pub fn classify_layer(path: &str, analysis: &FileAnalysis) -> Layer {
         .and_then(|n| n.to_str())
         .unwrap_or("");
 
-    // 1. True build/dependency/compiler manifests -> Config
     if is_build_manifest(path) {
         return Layer::Config;
     }
 
-    // 2. Database migrations & schema files -> Migrations (ordered before Types/Core!)
     if lower.contains("alembic/versions/")
         || lower.contains("/migrations/")
         || lower.starts_with("migrations/")
@@ -519,7 +982,6 @@ pub fn classify_layer(path: &str, analysis: &FileAnalysis) -> Layer {
         return Layer::Migrations;
     }
 
-    // 3. Docs, CI workflows, Helm/K8s/OpenAPI specs -> Docs (late layer, NOT blocking Slice 1!)
     if lower.ends_with(".md")
         || lower.ends_with(".mdx")
         || lower.ends_with(".rst")
@@ -534,7 +996,6 @@ pub fn classify_layer(path: &str, analysis: &FileAnalysis) -> Layer {
         return Layer::Docs;
     }
 
-    // 4. Tests & test fixtures (`testdata/`, `*_fixtures/`, `.stories.*`)
     if lower.starts_with("tests/")
         || lower.starts_with("test/")
         || lower.contains("/tests/")
@@ -554,7 +1015,6 @@ pub fn classify_layer(path: &str, analysis: &FileAnalysis) -> Layer {
         return Layer::Tests;
     }
 
-    // 5. Types, schemas, models, GraphQL, serializers
     if analysis.is_mostly_types
         || lower.ends_with(".d.ts")
         || lower.ends_with(".graphql")
@@ -575,7 +1035,6 @@ pub fn classify_layer(path: &str, analysis: &FileAnalysis) -> Layer {
         return Layer::Types;
     }
 
-    // 6. API, routers, Next.js App Router, CLI entrypoints (`index.ts` is NOT blindly Api!)
     if lower.contains("/api/")
         || lower.contains("/routes/")
         || lower.contains("/routers/")
@@ -598,6 +1057,7 @@ pub fn classify_layer(path: &str, analysis: &FileAnalysis) -> Layer {
             "main.ts"
                 | "main.py"
                 | "main.go"
+                | "main.rs"
                 | "server.ts"
                 | "server.go"
                 | "app.py"
@@ -663,8 +1123,6 @@ fn test_target_stem(path: &str) -> Option<String> {
     None
 }
 
-/// Scoped test-to-source matching preventing cross-workspace false positives (e.g. `billing/views.py`
-/// vs `orders/views.py` or `apps/web/.../page.tsx` vs `apps/admin/.../page.tsx`).
 fn test_matches_source_scoped(test_path: &str, src_path: &str, stem: &str) -> bool {
     let src_stem = Path::new(src_path)
         .file_stem()
@@ -684,21 +1142,15 @@ fn test_matches_source_scoped(test_path: &str, src_path: &str, stem: &str) -> bo
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_default();
 
-    // 1. Same directory (e.g., Go `foo_test.go` & `foo.go`, TS `foo.test.ts` & `foo.ts`).
     if test_dir == src_dir {
         return true;
     }
-
-    // 2. Sibling `__tests__` or `tests` subdirectory inside the source directory.
     if test_dir.strip_suffix("/__tests__") == Some(src_dir.as_str())
         || test_dir.strip_suffix("/tests") == Some(src_dir.as_str())
     {
         return true;
     }
 
-    // 3. Top-level `tests/...` mirroring `src/...` or `app/...`: require same workspace prefix
-    //    (e.g., `packages/a/tests/...` only matches `packages/a/...`) and avoid ambiguous generic
-    //    names like `index`, `page`, `views`, `handler`, `main` when directories don't match.
     let is_ambiguous_stem = matches!(
         stem,
         "index" | "page" | "layout" | "views" | "models" | "routes" | "handler" | "main" | "app"

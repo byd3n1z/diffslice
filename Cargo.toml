@@ -1,6 +1,6 @@
 [package]
 name = "diffslice"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.96"
 description = "Split large AI-generated diffs into compiling, lossless Git or gh-stack layers using pure-Rust AST analysis and compiler-oracle fixpoint convergence — zero LLM calls."
@@ -10,9 +10,19 @@ repository = "https://github.com/byd3n1z/diffslice"
 homepage = "https://github.com/byd3n1z/diffslice"
 keywords = ["git", "stacked-prs", "diff", "code-review", "cli"]
 categories = ["command-line-utilities", "development-tools"]
+exclude = ["scripts/", "benchmarks/", ".github/"]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.{ archive-format }"
+bin-dir = "{ name }-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive", "env"] }
+clap_complete = "4.6.12"
 ctrlc = "3.5.4"
 imara-diff = "0.2.0"
 oxc_allocator = "0.152.0"

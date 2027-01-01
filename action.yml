@@ -1,0 +1,167 @@
+name: "DiffSlice PR Stack Plan"
+description: "Analyze a Pull Request diff with pure-Rust AST + compiler-oracle slicing and post a sticky stacked-PR plan comment."
+branding:
+  icon: "layers"
+  color: "orange"
+
+inputs:
+  version:
+    description: "DiffSlice release tag to install (e.g. v0.3.0) or 'latest'."
+    required: false
+    default: "v0.3.0"
+  base:
+    description: "Base branch/ref to diff against (defaults to PR base branch or main)."
+    required: false
+    default: ""
+  max_loc:
+    description: "Soft line-of-code target per slice."
+    required: false
+    default: "350"
+  max_slices:
+    description: "Maximum number of slices to produce."
+    required: false
+    default: "6"
+  verify_cmd:
+    description: "Optional custom compiler/type-checker verification command."
+    required: false
+    default: ""
+  no_verify:
+    description: "Skip external compiler oracles and run fast pure-Rust static AST/DAG planning only."
+    required: false
+    default: "false"
+  split_new_files:
+    description: "Progressively split large newly added files along AST declaration boundaries."
+    required: false
+    default: "false"
+  post_comment:
+    description: "Post or update a sticky PR comment containing the slice plan and Mermaid DAG."
+    required: false
+    default: "true"
+  token:
+    description: "GitHub token with pull-requests: write permission for posting sticky PR comments."
+    required: false
+    default: "${{ github.token }}"
+
+outputs:
+  comment_path:
+    description: "Path to the generated Markdown PR comment file."
+    value: "${{ steps.plan.outputs.comment_path }}"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install diffslice binary (checksum verified)
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        OS="$(uname -s)"
+        ARCH="$(uname -m)"
+        case "${OS}:${ARCH}" in
+          Linux:x86_64)   TARGET="x86_64-unknown-linux-gnu"; EXT="tar.gz" ;;
+          Darwin:arm64)   TARGET="aarch64-apple-darwin"; EXT="tar.gz" ;;
+          Darwin:x86_64)  TARGET="x86_64-apple-darwin"; EXT="tar.gz" ;;
+          *)
+            echo "::error::Unsupported runner platform ${OS}/${ARCH} for diffslice action."
+            exit 1
+            ;;
+        esac
+
+        TAG="${INPUT_VERSION}"
+        if [ "${TAG}" = "latest" ]; then
+          TAG="$(curl -fsSL https://api.github.com/repos/byd3n1z/diffslice/releases/latest | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
+        fi
+        if [ -z "${TAG}" ]; then
+          echo "::error::Failed to resolve diffslice release tag."
+          exit 1
+        fi
+
+        ARCHIVE="diffslice-${TAG}-${TARGET}.${EXT}"
+        BASE_URL="https://github.com/byd3n1z/diffslice/releases/download/${TAG}"
+        TMP_DIR="${RUNNER_TEMP}/diffslice-install"
+        mkdir -p "${TMP_DIR}"
+
+        curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
+        curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
+
+        EXPECTED="$(grep " ${ARCHIVE}$" "${TMP_DIR}/SHA256SUMS.txt" | awk '{print $1}')"
+        if [ -z "${EXPECTED}" ]; then
+          echo "::error::Archive ${ARCHIVE} missing from SHA256SUMS.txt"
+          exit 1
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then
+          ACTUAL="$(sha256sum "${TMP_DIR}/${ARCHIVE}" | awk '{print $1}')"
+        else
+          ACTUAL="$(shasum -a 256 "${TMP_DIR}/${ARCHIVE}" | awk '{print $1}')"
+        fi
+        if [ "${EXPECTED}" != "${ACTUAL}" ]; then
+          echo "::error::SHA256 checksum mismatch for ${ARCHIVE}"
+          exit 1
+        fi
+
+        tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"
+        BIN_DIR="${RUNNER_TEMP}/diffslice-bin"
+        mkdir -p "${BIN_DIR}"
+        mv "${TMP_DIR}/diffslice-${TAG}-${TARGET}/diffslice" "${BIN_DIR}/diffslice"
+        chmod +x "${BIN_DIR}/diffslice"
+        echo "${BIN_DIR}" >> "${GITHUB_PATH}"
+
+    - name: Run diffslice plan
+      id: plan
+      shell: bash
+      env:
+        INPUT_BASE: ${{ inputs.base }}
+        PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+        INPUT_MAX_LOC: ${{ inputs.max_loc }}
+        INPUT_MAX_SLICES: ${{ inputs.max_slices }}
+        INPUT_VERIFY_CMD: ${{ inputs.verify_cmd }}
+        INPUT_NO_VERIFY: ${{ inputs.no_verify }}
+        INPUT_SPLIT_NEW_FILES: ${{ inputs.split_new_files }}
+      run: |
+        set -euo pipefail
+        BASE_REF="${INPUT_BASE}"
+        if [ -z "${BASE_REF}" ]; then
+          if [ -n "${PR_BASE_REF}" ]; then
+            BASE_REF="origin/${PR_BASE_REF}"
+          else
+            BASE_REF="origin/main"
+          fi
+        fi
+
+        ARGS=(plan "${BASE_REF}..HEAD" --format github-comment --max-loc "${INPUT_MAX_LOC}" --max-slices "${INPUT_MAX_SLICES}")
+        if [ "${INPUT_NO_VERIFY}" = "true" ]; then
+          ARGS+=(--no-verify)
+        elif [ -n "${INPUT_VERIFY_CMD}" ]; then
+          ARGS+=(--verify-cmd "${INPUT_VERIFY_CMD}")
+        fi
+        if [ "${INPUT_SPLIT_NEW_FILES}" = "true" ]; then
+          ARGS+=(--split-new-files)
+        fi
+
+        COMMENT_PATH="${RUNNER_TEMP}/diffslice-comment.md"
+        diffslice "${ARGS[@]}" > "${COMMENT_PATH}"
+        echo "comment_path=${COMMENT_PATH}" >> "${GITHUB_OUTPUT}"
+
+    - name: Post or update sticky PR comment
+      if: inputs.post_comment == 'true' && github.event.pull_request.number != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        COMMENT_PATH: ${{ steps.plan.outputs.comment_path }}
+      run: |
+        set -euo pipefail
+        EXISTING_ID="$(gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" --paginate \
+          --jq '.[] | select(.body | contains("<!-- diffslice-plan -->")) | .id' | head -n1 || true)"
+
+        if [ -n "${EXISTING_ID}" ]; then
+          gh api -X PATCH "repos/${REPO}/issues/comments/${EXISTING_ID}" \
+            -F "body=@${COMMENT_PATH}" >/dev/null
+          echo "Updated existing DiffSlice comment #${EXISTING_ID}"
+        else
+          gh api -X POST "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+            -F "body=@${COMMENT_PATH}" >/dev/null
+          echo "Created DiffSlice stack plan comment on PR #${PR_NUMBER}"
+        fi

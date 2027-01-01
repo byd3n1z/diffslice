@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
+use crate::analysis::ast::FileAnalysis;
 use crate::analysis::graph::ChangeUnit;
+use crate::analysis::imports::{synthesize_added_file_blocks, synthesize_modified_with_imports};
 use crate::error::{DiffSliceError, Result};
 use crate::git::GitRepo;
 use crate::git::diff::{FileDiff, FileStatus, LineHunk, synthesize_partial_text};
@@ -29,12 +31,15 @@ pub struct PrefixState {
 impl PrefixState {
     /// Synthesize the exact file states for the given cumulative set of `ChangeUnit` indices.
     ///
-    /// Uses deterministic `BTreeMap` ordering and a strict two-pass merge (deletions first,
-    /// creations/modifications second) so rename+add (`a -> b` + new `a`) and chained renames
-    /// (`a -> b`, `b -> c`) can never clobber a newly created file.
+    /// Uses deterministic `BTreeMap` ordering, strict two-pass merge (deletions first,
+    /// creations/modifications second), `ImportLedger` minimal import splicing for split modified
+    /// files, progressive AST block synthesis for `--split-new-files`, and exact raw `new_bytes`
+    /// whenever all units of a file are included (guaranteeing `tree(Slice_N) == tree(target)`).
     pub fn build(
         file_diffs: &[FileDiff],
         units: &[ChangeUnit],
+        analyses: &[FileAnalysis],
+        old_analyses: &[Option<FileAnalysis>],
         included_unit_ids: &[usize],
     ) -> Self {
         let mut by_file: BTreeMap<usize, Vec<&ChangeUnit>> = BTreeMap::new();
@@ -50,13 +55,27 @@ impl PrefixState {
             let fd = &file_diffs[file_idx];
             let total_units_for_file = units.iter().filter(|u| u.file_idx == file_idx).count();
             let all_units_selected = selected_units.len() >= total_units_for_file;
+            let new_analysis = analyses.get(file_idx);
+            let old_analysis = old_analyses.get(file_idx).and_then(|o| o.as_ref());
 
             match &fd.status {
                 FileStatus::Deleted => {
                     deletions.push(fd.path.clone());
                 }
                 FileStatus::Added => {
-                    presents.push((fd.path.clone(), full_target_snapshot(fd)));
+                    if all_units_selected || fd.is_binary || fd.new_mode == "160000" {
+                        presents.push((fd.path.clone(), full_target_snapshot(fd)));
+                    } else {
+                        let bytes =
+                            synthesize_selected_added_blocks(fd, &selected_units, new_analysis);
+                        presents.push((
+                            fd.path.clone(),
+                            FileSnapshot::Present {
+                                mode: fd.new_mode.clone(),
+                                bytes,
+                            },
+                        ));
+                    }
                 }
                 FileStatus::Renamed { old_path } => {
                     deletions.push(old_path.clone());
@@ -68,7 +87,12 @@ impl PrefixState {
                         let bytes = if all_units_selected || fd.is_binary {
                             fd.new_bytes.clone().unwrap_or_default()
                         } else {
-                            synthesize_selected_hunks(fd, &selected_units)
+                            synthesize_selected_hunks(
+                                fd,
+                                &selected_units,
+                                old_analysis,
+                                new_analysis,
+                            )
                         };
                         FileSnapshot::Present {
                             mode: fd.new_mode.clone(),
@@ -92,7 +116,12 @@ impl PrefixState {
                         let bytes = if all_units_selected || fd.is_binary {
                             fd.new_bytes.clone().unwrap_or_default()
                         } else {
-                            synthesize_selected_hunks(fd, &selected_units)
+                            synthesize_selected_hunks(
+                                fd,
+                                &selected_units,
+                                old_analysis,
+                                new_analysis,
+                            )
                         };
                         let mode = if all_units_selected {
                             fd.new_mode.clone()
@@ -105,8 +134,6 @@ impl PrefixState {
             }
         }
 
-        // Pass 1: Deletions (including rename `old_path` removals).
-        // Pass 2: Creations & modifications (always take precedence over a deletion of the same path).
         let mut files = BTreeMap::new();
         for path in deletions {
             files.insert(path, FileSnapshot::Deleted);
@@ -132,10 +159,16 @@ fn full_target_snapshot(fd: &FileDiff) -> FileSnapshot {
     }
 }
 
-fn synthesize_selected_hunks(fd: &FileDiff, selected_units: &[&ChangeUnit]) -> Vec<u8> {
+fn synthesize_selected_hunks(
+    fd: &FileDiff,
+    selected_units: &[&ChangeUnit],
+    old_analysis: Option<&FileAnalysis>,
+    new_analysis: Option<&FileAnalysis>,
+) -> Vec<u8> {
     let before = fd.old_text().unwrap_or("");
     let after = fd.new_text().unwrap_or("");
     let mut hunks: Vec<LineHunk> = Vec::new();
+    let uses_ledger = selected_units.iter().any(|u| u.uses_import_ledger);
     for unit in selected_units {
         for &hunk_idx in &unit.hunk_indices {
             if let Some(h) = fd.hunks.get(hunk_idx) {
@@ -146,7 +179,37 @@ fn synthesize_selected_hunks(fd: &FileDiff, selected_units: &[&ChangeUnit]) -> V
     if hunks.is_empty() {
         return fd.new_bytes.clone().unwrap_or_default();
     }
+    if uses_ledger && let (Some(old_a), Some(new_a)) = (old_analysis, new_analysis) {
+        let lang = selected_units
+            .first()
+            .map(|u| u.language)
+            .unwrap_or(crate::analysis::ast::Language::Other);
+        return synthesize_modified_with_imports(lang, before, after, &hunks, old_a, new_a, true);
+    }
     synthesize_partial_text(before, after, &hunks)
+}
+
+fn synthesize_selected_added_blocks(
+    fd: &FileDiff,
+    selected_units: &[&ChangeUnit],
+    new_analysis: Option<&FileAnalysis>,
+) -> Vec<u8> {
+    let after = fd.new_text().unwrap_or("");
+    let Some(new_a) = new_analysis else {
+        return fd.new_bytes.clone().unwrap_or_default();
+    };
+    let mut block_indices = Vec::new();
+    for unit in selected_units {
+        block_indices.extend_from_slice(&unit.added_block_indices);
+    }
+    if block_indices.is_empty() {
+        return fd.new_bytes.clone().unwrap_or_default();
+    }
+    let lang = selected_units
+        .first()
+        .map(|u| u.language)
+        .unwrap_or(crate::analysis::ast::Language::Other);
+    synthesize_added_file_blocks(lang, after, &block_indices, new_a)
 }
 
 /// Materialize a `PrefixState` directly into a Git tree SHA using a temporary `GIT_INDEX_FILE`
@@ -163,7 +226,6 @@ pub fn write_prefix_tree(repo: &GitRepo, base_tree: &str, state: &PrefixState) -
         repo.git_with_env_and_stdin(&["read-tree", base_tree], &env, &[])?;
 
         let mut index_info = Vec::new();
-        // Write deletions before creations so file<->directory replacements succeed cleanly.
         for (path, snapshot) in &state.files {
             if matches!(snapshot, FileSnapshot::Deleted) {
                 index_info.extend_from_slice(

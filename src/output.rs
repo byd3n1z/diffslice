@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::emit::{EmitResult, UndoResult};
+use crate::emit::{CleanResult, EmitResult, UndoResult};
 use crate::git::ResolvedRange;
 use crate::planner::converge::ConvergenceReport;
 
@@ -76,8 +76,13 @@ pub fn print_plan_human(out: &PlanOutput<'_>, print_stack_md: bool) {
     }
 
     if !out.report.oracles_used.is_empty() {
+        let cache_note = if out.report.oracle_cache_hits > 0 {
+            format!(", {} cache hit(s)", out.report.oracle_cache_hits)
+        } else {
+            String::new()
+        };
         println!(
-            "  oracles: {} ({} run(s), {} ms)",
+            "  oracles: {} ({} run(s){cache_note}, {} ms)",
             out.report.oracles_used.join(", "),
             out.report.oracle_runs,
             out.report.duration_ms
@@ -197,6 +202,35 @@ pub fn print_undo_human(res: &UndoResult) {
     }
     for d in &res.deleted_refs {
         println!("  [deleted]  {d}");
+    }
+}
+
+pub fn print_clean_human(res: &CleanResult) {
+    let mode = if res.dry_run { "dry-run" } else { "complete" };
+    println!(
+        "diffslice clean ({mode})  prefix=`{}/*`  merged_only={}",
+        res.prefix, res.merged_only
+    );
+    if res.deleted_branches.is_empty()
+        && res.skipped_checked_out.is_empty()
+        && res.kept_unmerged.is_empty()
+    {
+        println!("  (no branches matched prefix)");
+        return;
+    }
+    let del_tag = if res.dry_run {
+        "would-delete"
+    } else {
+        "deleted"
+    };
+    for b in &res.deleted_branches {
+        println!("  [{del_tag}] {b}");
+    }
+    for b in &res.skipped_checked_out {
+        println!("  [skipped-checked-out] {b}");
+    }
+    for b in &res.kept_unmerged {
+        println!("  [kept-unmerged] {b}");
     }
 }
 
