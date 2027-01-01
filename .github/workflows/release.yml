@@ -40,7 +40,7 @@ jobs:
             bin: diffslice.exe
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -50,7 +50,7 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Match tag, checkout, Cargo and Action
@@ -85,7 +85,7 @@ jobs:
       - name: Verify the exact packaged binary
         run: python scripts/test_package.py --archive-dir dist --target ${{ matrix.target }}
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: release-${{ matrix.target }}
           path: dist/diffslice-*.${{ matrix.archive }}
@@ -98,7 +98,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           path: dist
           pattern: release-*
@@ -165,7 +165,9 @@ jobs:
           done
           test -s "diffslice-$GITHUB_REF_NAME-x86_64-pc-windows-msvc.zip"
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
+          name: DiffSlice ${{ github.ref_name }}
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: dist/*

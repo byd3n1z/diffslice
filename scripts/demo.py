@@ -105,6 +105,8 @@ def demo(root, binary, pause, cast=None):
 
 
 if __name__ == "__main__":
+    # A Windows CI pipe may default to CP1252. Reports contain Unicode (e.g. U+2212).
+    sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser()
     parser.add_argument("--bin", type=Path, required=True)
     parser.add_argument("--pause", action="store_true")

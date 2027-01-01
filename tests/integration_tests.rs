@@ -1897,11 +1897,18 @@ languages = ["py"]
             "2",
         ],
     );
-    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     let v: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(v["report"]["lossless_verified"], true);
     let slices = v["report"]["slices"].as_array().unwrap().len();
     assert!(slices >= 3, "expected >= 3 slices: {stdout}");
+    assert_eq!(
+        git(root, &["worktree", "list", "--porcelain"])
+            .lines()
+            .filter(|line| line.starts_with("worktree "))
+            .count(),
+        1
+    );
     let cache_hits = v["report"]["oracle_cache_hits"].as_u64().unwrap();
     assert_eq!(cache_hits, 0);
     assert_eq!(v["report"]["oracle_runs"].as_u64(), Some(slices as u64 * 2));

@@ -2,7 +2,15 @@
 
 All notable changes to `diffslice` are documented in this file.
 
-## [0.5.0] – Unreleased
+## [0.5.1] – 2027-01-02
+
+This is the first packaged release of the 0.5 series. See the 0.5.0 notes below for features and upgrade instructions.
+
+- The review demo writes UTF-8 output even when a Windows runner redirects stdout using CP1252.
+- Parallel checks use distinct Git worktree names and coordinate registry updates. Failure logs include the underlying Git error and JSON diagnostics.
+- CI and release workflows use Node.js 24 versions of the checkout, Python, artifact and release actions.
+
+## [0.5.0] – 2027-01-01 (source tag only)
 
 ### Planning and verification
 

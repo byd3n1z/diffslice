@@ -6,7 +6,7 @@ branding:
 inputs:
   version:
     description: Release tag to install
-    default: "v0.5.0"
+    default: "v0.5.1"
   base:
     description: Base revision for non-PR events. Pull requests always use the event's base and head SHAs.
     default: origin/main

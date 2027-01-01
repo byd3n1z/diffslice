@@ -1,6 +1,6 @@
 [package]
 name = "diffslice"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 rust-version = "1.96"
 description = "Split large AI-generated diffs into compiling, lossless Git, GitHub, GitLab, Graphite, Jujutsu, or Gerrit PR stacks using pure-Rust AST analysis and compiler-oracle convergence — zero LLM calls."

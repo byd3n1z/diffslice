@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tempfile::TempDir;
@@ -9,6 +10,9 @@ use crate::error::{DiffSliceError, Result};
 use crate::git::GitRepo;
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+// Only serialize changes to Git's shared worktree registry. Checkouts and
+// verification commands run outside this lock, even with multiple workers.
+static WORKTREE_REGISTRY: Mutex<()> = Mutex::new(());
 
 pub fn install_ctrlc_handler() {
     let _ = ctrlc::set_handler(|| {
@@ -47,7 +51,8 @@ impl ScratchWorktree {
         link_paths: &[String],
     ) -> Result<Self> {
         let container = tempfile::Builder::new().prefix("diffslice-wt-").tempdir()?;
-        let path = container.path().join("worktree");
+        // Git derives the registry entry from the last path component.
+        let path = container.path().join(container.path().file_name().unwrap());
         let pycache_dir = container.path().join("pycache");
         std::fs::create_dir_all(&pycache_dir)?;
         let mut args = vec!["worktree", "add", "--detach", "--force"];
@@ -56,7 +61,10 @@ impl ScratchWorktree {
         }
         let dest = path.to_string_lossy();
         args.extend([&dest, base_commit]);
-        repo.git_stdout_text(&args)?;
+        {
+            let _guard = WORKTREE_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            repo.git_stdout_text(&args)?;
+        }
         let mut wt = Self {
             repo: repo.clone(),
             container: Some(container),
@@ -168,14 +176,17 @@ impl ScratchWorktree {
             )));
         }
         let path = self.path.to_string_lossy();
-        self.repo
-            .git_stdout_text(&["worktree", "remove", "--force", &path])
-            .map_err(|_| {
-                DiffSliceError::Environment(format!(
-                    "scratch worktree removal failed; inspect links in {} then run git worktree remove on its worktree subdirectory",
-                    retained.display()
-                ))
-            })?;
+        {
+            let _guard = WORKTREE_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            self.repo
+                .git_stdout_text(&["worktree", "remove", "--force", &path])
+                .map_err(|err| {
+                    DiffSliceError::Environment(format!(
+                        "scratch worktree removal failed: {err}; inspect links in {} then run git worktree remove on {}",
+                        retained.display(), path
+                    ))
+                })?;
+        }
         std::fs::remove_dir_all(&retained).map_err(|err| {
             DiffSliceError::Environment(format!(
                 "cannot remove scratch container {}: {err}",

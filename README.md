@@ -33,7 +33,7 @@ Each branch builds on the previous one. Review **02 against 01** to see just the
 
 ## Quickstart
 
-This guide targets **0.5.0**. Install Git and put your project's build tools on `PATH` if you want to run checks. Get a binary from [GitHub Releases](https://github.com/byd3n1z/diffslice/releases), verify it against `SHA256SUMS.txt` and put `diffslice` on `PATH`. You can also build this checkout with Rust 1.96+ using `cargo install --path . --locked`.
+This guide targets **0.5.1**. Install Git and put your project's build tools on `PATH` if you want to run checks. Get a binary from [GitHub Releases](https://github.com/byd3n1z/diffslice/releases), verify it against `SHA256SUMS.txt` and put `diffslice` on `PATH`. You can also build this checkout with Rust 1.96+ using `cargo install --path . --locked`.
 
 **Want to try it in a disposable repository?** From a DiffSlice source checkout with Git and Python 3.11+, run the [invoice demo](scripts/demo.py). It creates a temporary repository, plans the change, writes a Markdown report, creates branches, shows stack status, absorbs a fix, restacks and undoes the last operation. It cleans up afterward. Add `--pause` to step through each command or `--cast invoice.cast` to save a 45-second terminal replay with selected output and condensed timing.
 
@@ -311,7 +311,7 @@ A useful first request for an agent is *“Plan my staged changes, show the chec
 
 The GitHub Action uses the pull request's base and head revisions. By default it writes a static plan to the job summary. Fork pull requests stay in this mode. For trusted same-repository pull requests, compiler checks and bot comments are separate opt-ins.
 
-The workflow below requires the `v0.5.0` release tag and its binary assets. The Action supports Linux x86-64 and macOS x86-64 or arm64 with Bash and Python 3.11+. Commenting also needs `gh` and write permission.
+The workflow below requires the `v0.5.1` release tag and its binary assets. The Action supports Linux x86-64 and macOS x86-64 or arm64 with Bash and Python 3.11+. Commenting also needs `gh` and write permission.
 
 ```yaml
 on: pull_request
@@ -321,11 +321,11 @@ jobs:
   review:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: byd3n1z/diffslice@v0.5.0
+      - uses: byd3n1z/diffslice@v0.5.1
         with:
           no_verify: true
           post_comment: false
