@@ -519,7 +519,15 @@ impl GitRepo {
         let env = [("GIT_INDEX_FILE", path.as_ref())];
         let result = (|| {
             if index.try_exists()? {
-                std::fs::copy(index, &tmp)?;
+                // Git compares each entry's mtime with the index timestamp to
+                // decide whether a same-size write needs a content check.
+                // A newer copy can silently hide a racy edit. Read both the
+                // timestamp and bytes from the same open index generation.
+                let mut original = std::fs::File::open(index)?;
+                let modified = original.metadata()?.modified()?;
+                let mut private = std::fs::File::create_new(&tmp)?;
+                std::io::copy(&mut original, &mut private)?;
+                private.set_modified(modified)?;
             }
             if !self
                 .git_with_env_and_stdin(&["ls-files", "-u", "-z"], &env, &[])?

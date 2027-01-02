@@ -95,6 +95,51 @@ fn r07_commit_range_filters_rename_both_ways_and_preserves_raw_target() {
 }
 
 #[test]
+fn snapshot_preserves_gits_racy_index_check_for_same_size_edits() {
+    let (dir, repo) = init("sha1");
+    let root = dir.path();
+    git(root, &["config", "core.trustctime", "false"]);
+    git(root, &["config", "core.checkStat", "minimal"]);
+    let file = root.join("gone.txt");
+    let index = root.join(".git/index");
+    let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let touch = |path: &Path| {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+    };
+    fs::write(&file, "111").unwrap();
+    touch(&file);
+    git(root, &["add", "gone.txt"]);
+    touch(&index);
+    fs::write(&file, "222").unwrap();
+    touch(&file);
+    let original = fs::read(&index).unwrap();
+    for no_untracked in [false, true] {
+        let snapshot = repo
+            .resolve_range(&RangeOptions {
+                uncommitted: true,
+                no_untracked,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            git(
+                root,
+                &["show", &format!("{}:gone.txt", snapshot.target_tree)]
+            ),
+            "222"
+        );
+    }
+    assert_eq!(fs::read(&index).unwrap(), original);
+    assert_eq!(fs::metadata(index).unwrap().modified().unwrap(), stamp);
+    assert_eq!(git(root, &["show", ":gone.txt"]), "111");
+}
+
+#[test]
 fn r08_private_index_sees_staged_additions_and_respects_untracking() {
     let (dir, repo) = init("sha1");
     let p = dir.path();

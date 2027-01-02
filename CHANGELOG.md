@@ -2,7 +2,9 @@
 
 All notable changes to `diffslice` are documented in this file.
 
-## [0.6.0] – Unreleased
+## [0.6.0] – 2027-01-02
+
+- Working-tree snapshots preserve the Git index timestamp so that rapid same-size edits can be detected even when file timestamps coincide.
 
 ### First review
 
