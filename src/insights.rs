@@ -419,14 +419,26 @@ header p{color:#c6efe2}h1,h2{margin:0 0 12px;line-height:1.25}h1{font-size:1.9em
 dl{margin:0;display:grid;grid-template-columns:9em 1fr;gap:8px}dt{font-weight:600;color:#00635a}dd{margin:0}
 nav{display:flex;gap:5px;flex-wrap:wrap;margin-top:20px}a{color:#065c56;background:#d8efe6;padding:6px 10px;border-radius:5px;text-decoration:none}a:focus,a:hover{text-decoration:underline}
 @media(max-width:570px){dl{grid-template-columns:1fr;gap:2px}dd{margin-bottom:10px}}@media print{section{break-inside:avoid}header,header p{color:black}nav{display:none}}
-</style></head><body><main><header><h1>DiffSlice · Stack review</h1>"#;
+section:target{outline:3px solid #07816d} .map{display:grid;gap:10px}
+.layer{display:flex;flex-wrap:wrap;align-items:center;gap:8px;border-top:1px solid #dae5e3;padding-top:10px}
+.layer strong{flex:1 1 180px}.risk{padding:3px 8px;border-radius:6px;background:#eef3f2}
+.risk[data-level="high"]{background:#ffe4dd;color:#902810}.risk[data-level="medium"]{background:#fff0cc;color:#754405}
+meter{width:90px}summary{cursor:pointer;color:#00635a;font-weight:600}
+</style></head><body><main><header id="top"><h1>DiffSlice · Stack review</h1>"#;
 
 /// Export a deliberately narrow projection. Never include source text, diagnostic
 /// snippets, custom command lines, .git paths, private notes, or full repository config.
 pub fn report(plan: &SavedPlan, html: bool) -> Result<String> {
     let snapshot = archive(plan)?;
+    let source = if plan.range.is_staged {
+        "Staged changes"
+    } else if plan.range.is_uncommitted {
+        "Working tree snapshot"
+    } else {
+        "Commit range"
+    };
     let meta = format!(
-        "Plan {} · Base {} · Target {} · Effective tree {}",
+        "{source} · Plan {} · Base {} · Target {} · Effective tree {}",
         plan.plan_id,
         plan.range.base_commit,
         plan.range
@@ -476,6 +488,35 @@ pub fn report(plan: &SavedPlan, html: bool) -> Result<String> {
                     .insert(dep.slice_index);
             }
         }
+    }
+    if html {
+        let churn = |s: &crate::planner::partition::PlannedSlice| {
+            s.added_lines.saturating_add(s.removed_lines)
+        };
+        let peak = plan
+            .report
+            .slices
+            .iter()
+            .map(churn)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        buf.push_str("<section class=\"map\"><h2>Dependency map</h2><p>Bars compare changed lines with the largest slice. Follow the links to inspect prerequisites.</p>");
+        for s in &plan.report.slices {
+            let risk = s.risk.as_ref().map_or("unscored", |r| r.level.label());
+            let n = churn(s);
+            buf.push_str(&format!(
+                "<div class=\"layer\"><a href=\"#s{}\">#{}</a><strong>{}</strong><meter min=\"0\" max=\"{peak}\" value=\"{n}\" aria-label=\"Changed lines\"></meter>{n} lines <span class=\"risk\" data-level=\"{risk}\">{risk}</span>",
+                s.index, s.index, escape(s.custom_title.as_deref().unwrap_or(&s.slug),false)));
+            if let Some(deps) = dependencies.get(&s.index) {
+                buf.push_str(" Needs ");
+                for id in deps {
+                    buf.push_str(&format!("<a href=\"#s{id}\">#{id}</a>"));
+                }
+            }
+            buf.push_str("</div>");
+        }
+        buf.push_str("</section>");
     }
     for (s, record) in plan.report.slices.iter().zip(&snapshot.slices) {
         let title = format!(
@@ -549,7 +590,7 @@ pub fn report(plan: &SavedPlan, html: bool) -> Result<String> {
             for (key, value) in rows {
                 buf.push_str(&format!("<dt>{key}</dt><dd>{}</dd>", escape(&value, false)));
             }
-            buf.push_str("</dl></section>");
+            buf.push_str("</dl><p><a href=\"#top\">Back to overview</a></p></section>");
         } else {
             buf.push_str(&format!("## {}\n\n", markdown(&title)));
             for (key, value) in rows {

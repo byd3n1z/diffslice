@@ -1,0 +1,22 @@
+name: Suggest an improvement
+description: Describe a review workflow that DiffSlice could support better
+title: "[Feature] "
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to review?
+      description: Describe the size, language and review boundaries of an example change.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What should happen?
+      description: Include a sample command or output and any local or remote changes you would expect.
+    validations:
+      required: true
+  - type: textarea
+    id: workaround
+    attributes:
+      label: How do you handle this today?

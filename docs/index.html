@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DiffSlice · Plan your first review</title>
+<style>
+:root{font:16px/1.55 system-ui,sans-serif;color:#163834;background:#f6f8f5}
+*{box-sizing:border-box}body{max-width:1060px;margin:auto;padding:24px}
+header,nav,.bar{display:flex;flex-wrap:wrap;align-items:center;gap:16px}
+header{justify-content:space-between;border-bottom:1px solid #d4dfd9;padding-bottom:18px}
+header strong{font-size:1.28rem;letter-spacing:-.05em}svg{vertical-align:middle;margin-right:10px}
+a{color:#006557;text-underline-offset:4px}a:hover{color:#103834}
+h1{font-size:clamp(2.1rem,5vw,3.9rem);line-height:1.06;letter-spacing:-.055em;margin:16px 0}
+h2{font-size:1.14rem;margin:0}p{max-width:65ch}small{font-size:.85rem}
+.hero{margin:46px 0 32px}.eyebrow{color:#006557;letter-spacing:.11em;font-size:.76rem;font-weight:750}
+.grid{display:grid;grid-template-columns:2fr 3fr;gap:24px}
+form,article{min-width:0;padding:26px;border-radius:14px}
+form{background:white;border:1px solid #d4dfd9}article{background:#103735;color:#f7fffa}
+label{display:block;font-weight:650;margin:14px 0 6px}
+select,button{font:inherit;border:1px solid #b3c9bf;border-radius:7px;padding:8px;background:#fff;color:#143934}
+select{width:100%}button{cursor:pointer;font-size:.86rem;font-weight:700;background:#b6f2ce;padding:6px 13px}
+button:hover{background:white}button:focus-visible,select:focus-visible,a:focus-visible{outline:3px solid #db760c;outline-offset:3px}
+.bar{justify-content:space-between}pre{white-space:pre-wrap;overflow-wrap:anywhere;font: .94rem/1.55 ui-monospace,Consolas,monospace;color:#bcf5d4;margin:24px 0}
+article small{color:#d3e6df}footer{border-top:1px solid #d4dfd9;margin-top:32px;padding:22px 0}
+#notice{margin:18px 0 0;color:#435c55;font-size:.92rem}
+@media(max-width:760px){.grid{grid-template-columns:1fr}body{padding:16px}.hero{margin-top:28px}form,article{padding:20px}}
+</style>
+</head>
+<body>
+<header><strong><svg viewBox="0 0 32 32" width="30" height="30" aria-hidden="true" fill="none" stroke="#087763" stroke-width="2.5" stroke-linejoin="round"><path d="M2 9 16 2 30 9 16 16Z M2 16 16 23 30 16 M2 23 16 30 30 23"/></svg>DiffSlice</strong>
+<nav><a href="installation.md">Install</a><a href="configuration.md">Configuration</a><a href="first-stack.md">First PR</a><a href="recovery.md">Recovery</a></nav></header>
+<main>
+<div class="hero">
+<div class="eyebrow">DEVELOPER GUIDE &nbsp; / &nbsp; 0.6</div>
+<h1>Plan your first review.</h1>
+<p>Choose the changes you want to inspect. These commands save a plan, build an offline report and preview the branches without creating them.</p>
+</div>
+<div class="grid">
+<form id="settings">
+<h2>Choose a starting point</h2>
+<label for="source">Changes</label>
+<select id="source">
+<option value="main..HEAD">Feature branch against main</option>
+<option value="--staged">Staged changes</option>
+<option value="--uncommitted">Working tree including new files</option>
+<option value="--uncommitted --no-untracked">Working tree without untracked files</option>
+</select>
+<label for="strategy">Strategy</label>
+<select id="strategy">
+<option value="balanced">Balanced · follow dependencies</option>
+<option value="review">Review · prefer one owner</option>
+<option value="compact">Compact · fewer branches</option>
+</select>
+<label for="verification">Checks</label>
+<select id="verification"><option value="--no-verify">Static preview</option><option value="--verify">Run checks in a trusted project</option></select>
+<p id="notice" role="status"></p>
+</form>
+<article>
+<div class="bar"><h2>Run in your checkout</h2><button type="button" id="copy">Copy commands</button></div>
+<pre id="commands" tabindex="0"></pre>
+<small>Use unused output paths outside the repository. Open the HTML file locally. Stop on errors and check the effective tree before making changes.</small>
+<noscript>Enable JavaScript for the command builder or follow the first PR guide.</noscript>
+</article>
+</div>
+</main>
+<footer><h2>Prefer a disposable example?</h2><p>Run <code>diffslice demo --html invoice.html</code> with Git installed. No checkout or compiler is needed.</p></footer>
+<script>
+const get = id => document.getElementById(id);
+function update() {
+  const source = get('source').value;
+  const check = get('verification').value;
+  const strategy = get('strategy').value;
+  get('notice').textContent = (check === '--verify'
+    ? 'Project scripts may run with your permissions. Only use this in trusted repositories.'
+    : 'Static analysis checks the final tree without compiling the layers.') +
+    (source === '--uncommitted' ? ' Review untracked files for private data first.' : '') +
+    (source === 'main..HEAD' ? ' Replace main if your base branch differs.' : '');
+  get('commands').textContent = [
+    'diffslice plan ' + source + ' --strategy ' + strategy + ' ' + check + ' --save-plan ../review.json',
+    'diffslice report --from-plan ../review.json --format html --output ../review.html',
+    'diffslice apply --from-plan ../review.json --prefix slice/review ' + check + ' --dry-run'
+  ].join('\n\n');
+  get('copy').textContent = 'Copy commands';
+}
+get('settings').addEventListener('change', update);
+get('copy').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(get('commands').textContent);
+    get('copy').textContent = 'Copied';
+  } catch {
+    const range = document.createRange();
+    range.selectNodeContents(get('commands'));
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    get('copy').textContent = 'Press Ctrl/Cmd+C';
+  }
+});
+update();
+</script>
+</body>
+</html>

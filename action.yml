@@ -6,7 +6,7 @@ branding:
 inputs:
   version:
     description: Release tag to install
-    default: "v0.5.1"
+    default: "v0.6.0"
   base:
     description: Base revision for non-PR events. Pull requests always use the event's base and head SHAs.
     default: origin/main
@@ -28,13 +28,16 @@ inputs:
   post_comment:
     description: Update the authenticated bot's existing comment on same-repository pull requests
     default: "false"
+  stack_prefix:
+    description: Optional branch prefix for an open PR dashboard, for example slice/invoice. Requires pull-requests read.
+    default: ""
   token:
-    description: GitHub token for the optional comment step
+    description: GitHub token for the optional dashboard and comment steps
     default: "${{ github.token }}"
 outputs:
   comment_path:
     description: Markdown report path
-    value: "${{ steps.plan.outputs.comment_path }}"
+    value: "${{ steps.dashboard.outputs.comment_path || steps.plan.outputs.comment_path }}"
 runs:
   using: composite
   steps:
@@ -56,10 +59,19 @@ runs:
         NO_VERIFY: ${{ inputs.no_verify }}
         SPLIT_NEW_FILES: ${{ inputs.split_new_files }}
       run: python3 -I "$GITHUB_ACTION_PATH/scripts/pr_action.py" plan
+    - name: Add open pull requests to the review summary
+      id: dashboard
+      if: inputs.stack_prefix != '' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        STACK_PREFIX: ${{ inputs.stack_prefix }}
+        COMMENT_PATH: ${{ steps.plan.outputs.comment_path }}
+      run: python3 -I "$GITHUB_ACTION_PATH/scripts/pr_action.py" dashboard
     - name: Publish an optional same-repository bot comment
       if: inputs.post_comment == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.token }}
-        COMMENT_PATH: ${{ steps.plan.outputs.comment_path }}
+        COMMENT_PATH: ${{ steps.dashboard.outputs.comment_path || steps.plan.outputs.comment_path }}
       run: python3 -I "$GITHUB_ACTION_PATH/scripts/pr_action.py" comment

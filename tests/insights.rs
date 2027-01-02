@@ -237,3 +237,173 @@ fn pr_summary_contains_no_shell_command() {
     assert!(result.contains("--from-plan plan.json --dry-run"));
     assert!(!result.contains("DS_TEST_MARKER") && !result.contains("diffslice.test"));
 }
+
+#[test]
+fn demo_is_isolated_and_never_overwrites_reports() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let args = ["--json", "demo", "--html", "demo.html"];
+    let result: Value = serde_json::from_str(&run(dir, &args, 0)).unwrap();
+    assert_eq!(result["verification"], "static");
+    assert_eq!(result["lossless_verified"], true);
+    let path = dir.join("demo.html");
+    let html = fs::read_to_string(&path).unwrap();
+    assert!(html.contains("Dependency map") && html.contains("<meter") && html.contains(" Needs "));
+    assert!(!html.contains("<script"));
+    fs::write(&path, "previous").unwrap();
+    run(dir, &args, 4);
+    assert_eq!(fs::read_to_string(path).unwrap(), "previous");
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+}
+
+#[test]
+fn init_and_recovery_do_not_replace_local_changes() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let config = root.join(".diffslice.toml");
+    run(root, &["init", "--dry-run"], 0);
+    assert!(!config.exists());
+    run(root, &["init", "--yes", "--max-loc", "0"], 2);
+    run(
+        root,
+        &["init", "--yes", "--strategy", "review", "--max-loc", "97"],
+        0,
+    );
+    let content = fs::read_to_string(&config).unwrap();
+    let parsed: diffslice::config::RepoConfig = toml::from_str(&content).unwrap();
+    assert_eq!(parsed.max_loc, Some(97));
+    assert_eq!(parsed.strategy, diffslice::config::Strategy::Review);
+    run(root, &["init", "--yes"], 4);
+    assert_eq!(fs::read_to_string(&config).unwrap(), content);
+    git(root, &["checkout", "--detach", "HEAD"]);
+    fs::write(&config, "malformed = [").unwrap();
+    let view: Value = serde_json::from_str(&run(root, &["--json", "recover"], 0)).unwrap();
+    assert_eq!(view["dirty"], true);
+    assert_eq!(view["detached"], true);
+    assert!(view["last_operation"].is_null());
+    assert_eq!(fs::read_to_string(config).unwrap(), "malformed = [");
+}
+
+#[test]
+fn offline_dashboard_follows_the_recorded_branch_order() {
+    let tmp = fixture();
+    let root = tmp.path();
+    run(
+        root,
+        &[
+            "apply",
+            "main..HEAD",
+            "--no-verify",
+            "--prefix",
+            "review",
+            "--max-loc",
+            "1",
+        ],
+        0,
+    );
+    let view: Value = serde_json::from_str(&run(
+        root,
+        &[
+            "--json",
+            "stack",
+            "dashboard",
+            "--prefix",
+            "review",
+            "--base",
+            "main",
+        ],
+        0,
+    ))
+    .unwrap();
+    assert_eq!(view["rows"][0]["base"], "main");
+    assert!(view["rows"][0]["pull_request"].is_null());
+    for pair in view["rows"].as_array().unwrap().windows(2) {
+        assert_eq!(pair[1]["base"], pair[0]["layer"]["branch"]);
+    }
+    run(
+        root,
+        &[
+            "stack",
+            "dashboard",
+            "--prefix",
+            "review",
+            "--github",
+            "--invalid",
+        ],
+        2,
+    );
+    run(
+        root,
+        &[
+            "stack",
+            "dashboard",
+            "--prefix",
+            "review",
+            "--github",
+            "bad/owner/path",
+        ],
+        4,
+    );
+    run(root, &["recover"], 0);
+    run(root, &["undo", "--dry-run"], 0);
+}
+
+#[test]
+fn quickstart_replay_keeps_all_four_sources_distinct() {
+    use std::collections::BTreeSet;
+    let tmp = fixture();
+    let root = tmp.path();
+    fs::write(root.join("service.ts"), "export const value = 1;\n").unwrap();
+    git(root, &["add", "service.ts"]);
+    fs::write(root.join("service.ts"), "export const value = 2;\n").unwrap();
+    fs::write(root.join("local.md"), "untracked\n").unwrap();
+    let index = fs::read(root.join(".git/index")).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let mut targets = BTreeSet::new();
+    for (n, source) in [
+        &["main..HEAD"][..],
+        &["--staged"],
+        &["--uncommitted"],
+        &["--uncommitted", "--no-untracked"],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let plan = out.path().join(format!("plan-{n}.json"));
+        let path = plan.to_str().unwrap();
+        let mut args = vec!["plan"];
+        args.extend_from_slice(source);
+        args.extend(["--strategy", "review", "--no-verify", "--save-plan", path]);
+        run(root, &args, 0);
+        let saved: Value = serde_json::from_slice(&fs::read(&plan).unwrap()).unwrap();
+        let output = run(
+            root,
+            &[
+                "--json",
+                "apply",
+                "--from-plan",
+                path,
+                "--dry-run",
+                "--no-verify",
+            ],
+            0,
+        );
+        let preview: Value = serde_json::from_str(&output).unwrap();
+        let target = &saved["range"]["target_tree"];
+        assert!(
+            targets.insert(target.as_str().unwrap().to_owned()),
+            "{source:?}"
+        );
+        let layers = preview["report"]["slices"].as_array().unwrap();
+        assert_eq!(&layers.last().unwrap()["tree_sha"], target);
+        assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+        assert_eq!(
+            fs::read_to_string(root.join("service.ts")).unwrap(),
+            "export const value = 2;\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("local.md")).unwrap(),
+            "untracked\n"
+        );
+    }
+}

@@ -36,6 +36,28 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Plan a real change in a temporary Git repository, without a compiler or network.
+    Demo {
+        /// Save a self-contained review page. Never replaces an existing file.
+        #[arg(long)]
+        html: Option<PathBuf>,
+    },
+    /// Create .diffslice.toml without overwriting an existing configuration.
+    Init {
+        #[arg(long, value_enum)]
+        strategy: Option<crate::config::Strategy>,
+        #[arg(long)]
+        max_loc: Option<std::num::NonZeroUsize>,
+        #[arg(long)]
+        max_slices: Option<std::num::NonZeroUsize>,
+        /// Accept defaults for omitted values without prompting.
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Inspect local recovery options without modifying any refs or files.
+    Recover,
     /// Describe the local repository, tool availability and configuration.
     Doctor,
     /// Evaluate a freshly computed plan against [policy] in .diffslice.toml.
@@ -559,6 +581,17 @@ pub enum OwnerPolicy {
 }
 #[derive(Debug, Subcommand)]
 pub enum StackCommand {
+    /// Display the review chain. Optionally read GitHub PRs using gh.
+    Dashboard {
+        #[arg(long)]
+        prefix: String,
+        /// Read PRs from an explicit OWNER/REPO using the authenticated gh CLI.
+        #[arg(long)]
+        github: Option<String>,
+        /// Expected base of the first PR.
+        #[arg(long)]
+        base: Option<String>,
+    },
     List,
     Status {
         #[arg(long)]

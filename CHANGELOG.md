@@ -2,6 +2,24 @@
 
 All notable changes to `diffslice` are documented in this file.
 
+## [0.6.0] – Unreleased
+
+### First review
+
+- Run `diffslice demo --html invoice.html` with Git alone. Explore the dependencies, relative churn and risk of each slice offline.
+- Write a new project configuration with `init`, preview defaults with `init --dry-run` or use `init --yes` in automation.
+- Follow separate [planning examples](docs/first-stack.md) for commits, the index and working tree snapshots. Reports identify the selected source.
+
+### Reviewing a stack
+
+- Inspect the local branch chain with `stack dashboard --prefix PREFIX`. Add `--github OWNER/REPO --base main` to compare open PRs, review state, base branches and tips.
+- Inspect detached HEAD, local edits, conflicts and undo preconditions with `recover`. It makes no repairs automatically.
+- Set the optional `stack_prefix` Action input for links between related open PRs in the same repository. Existing workflows keep their previous permissions.
+
+### Distribution
+
+- The release workflow generates a Scoop manifest for the tested Windows archive. Packaged binaries also run the isolated demo during installation checks.
+
 ## [0.5.1] – 2027-01-02
 
 This is the first packaged release of the 0.5 series. See the 0.5.0 notes below for features and upgrade instructions.

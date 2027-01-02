@@ -1,3 +1,4 @@
+mod experience;
 use diffslice::cli::{ReportFormat, StackCommand};
 use diffslice::{
     engine::{self, PlanSession},
@@ -115,6 +116,7 @@ fn run(cli: Cli) -> Result<()> {
         None => std::env::current_dir()?,
     };
     match &cli.command {
+        Commands::Demo { html } => return experience::demo(html.as_deref(), cli.json),
         Commands::Doctor => return print_json(&insights::doctor(&start_dir)),
         Commands::Report {
             from_plan,
@@ -151,12 +153,51 @@ fn run(cli: Cli) -> Result<()> {
         _ => {}
     }
     let repo = GitRepo::discover(&start_dir)?;
+    match cli.command {
+        Commands::Init {
+            strategy,
+            max_loc,
+            max_slices,
+            yes,
+            dry_run,
+        } => {
+            return experience::init(
+                &repo,
+                strategy,
+                max_loc,
+                max_slices,
+                yes || cli.json || dry_run,
+                dry_run,
+                cli.json,
+            );
+        }
+        Commands::Recover => return experience::recover(&repo, cli.json),
+        Commands::Stack(StackCommand::Dashboard {
+            prefix,
+            github,
+            base,
+        }) => {
+            return experience::dashboard(
+                &repo,
+                &prefix,
+                github.as_deref(),
+                base.as_deref(),
+                cli.json,
+            );
+        }
+        _ => {}
+    }
     let repo_cfg = RepoConfig::load_from_repo(&repo.root)?;
 
     match cli.command {
-        Commands::Report { .. } | Commands::Doctor => unreachable!(),
+        Commands::Report { .. }
+        | Commands::Doctor
+        | Commands::Demo { .. }
+        | Commands::Recover
+        | Commands::Init { .. } => unreachable!(),
         Commands::Stack(command) => {
             let value = match command {
+                StackCommand::Dashboard { .. } => unreachable!(),
                 StackCommand::List => stack::list(&repo)?,
                 StackCommand::Status { prefix } => stack::status(&repo, prefix.as_deref())?,
                 StackCommand::Adopt {

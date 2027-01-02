@@ -1,0 +1,41 @@
+name: Report a bug
+description: Share a reproducible planning, verification or stack problem
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Remove tokens, private paths and proprietary code. For a security issue follow [SECURITY.md](https://github.com/byd3n1z/diffslice/blob/main/SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: DiffSlice version, Git version and operating system
+      placeholder: "diffslice 0.6.0, git 2.50, Windows 11"
+    validations:
+      required: true
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Input
+      options:
+        - Commit range
+        - Staged changes
+        - Working tree
+        - Saved plan
+        - Managed stack
+        - GitHub Action
+        - Other
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction steps
+      description: Include minimal commands or a public example, and whether the operation was a dry run.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and observed behavior
+      description: Include the exit code and a sanitized error excerpt if possible.
+    validations:
+      required: true

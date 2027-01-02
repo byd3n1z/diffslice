@@ -34,9 +34,21 @@ Each branch builds on the previous one. Review **02 against 01** to see just the
 
 ## Quickstart
 
-This guide targets **0.5.1**. Install Git and put your project's build tools on `PATH` if you want to run checks. Get a binary from [GitHub Releases](https://github.com/byd3n1z/diffslice/releases), verify it against `SHA256SUMS.txt` and put `diffslice` on `PATH`. You can also build this checkout with Rust 1.96+ using `cargo install --path . --locked`.
+**New in 0.6** · [First GitHub stack](docs/first-stack.md) · [Configuration](docs/configuration.md) · [Recovery](docs/recovery.md) · [Roadmap](ROADMAP.md)
 
-**Want to try it in a disposable repository?** From a DiffSlice source checkout with Git and Python 3.11+, run the [invoice demo](scripts/demo.py). It creates a temporary repository, plans the change, writes a Markdown report, creates branches, shows stack status, absorbs a fix, restacks and undoes the last operation. It cleans up afterward. Add `--pause` to step through each command or `--cast invoice.cast` to save a 45-second terminal replay with selected output and condensed timing.
+Open [docs/index.html](docs/index.html) locally to build a set of commands for your source, strategy and verification settings. The page works offline and never runs a command.
+
+Already built the CLI? Run this anywhere with Git installed. Open the generated report in a browser to inspect the changes and follow links between slices. No network access or Python installation is required for this demo.
+
+```sh
+diffslice demo --html invoice.html
+```
+
+Inside your project, preview settings with `diffslice init --dry-run`. Run `diffslice init` for guided setup. Existing configuration files are never overwritten.
+
+This guide covers the **0.6.0 source checkout**. For older binaries, use the README at the corresponding release tag. Install Git and put your project's build tools on `PATH` if you want to run checks. Get a binary from [GitHub Releases](https://github.com/byd3n1z/diffslice/releases), verify it against `SHA256SUMS.txt` and put `diffslice` on `PATH`. You can also build this checkout with Rust 1.96+ using `cargo install --path . --locked`.
+
+**Want to try the complete local write and undo cycle?** From a DiffSlice source checkout with Git and Python 3.11+, run the [invoice demo](scripts/demo.py). It creates a temporary repository, plans the change, writes a Markdown report, creates branches, shows stack status, absorbs a fix, restacks and undoes the last operation. It cleans up afterward. Add `--pause` to step through each command or `--cast invoice.cast` to save a 45-second terminal replay with selected output and condensed timing.
 
 ```sh
 python3 scripts/demo.py --bin target/release/diffslice
@@ -61,6 +73,8 @@ For a published release, inspect and run the installer for your platform. The sc
 | macOS Apple Silicon or Intel | `aarch64-apple-darwin` or `x86_64-apple-darwin` | [`bash scripts/install.sh`](scripts/install.sh) |
 | Windows x86-64 | `x86_64-pc-windows-msvc` | [`.\scripts\install.ps1`](scripts/install.ps1) in PowerShell |
 
+Starting with 0.6, Windows releases also include a standalone Scoop manifest. Download `diffslice.json` from the same release, inspect the version, archive URL and hash, then run `scoop install .\diffslice.json` in the download directory. The manifest requires the published ZIP. For an unpublished build, extract the ZIP directly. See [installation and updates](docs/installation.md).
+
 If you use `cargo-binstall`, this repository includes [archive metadata](Cargo.toml). Check `diffslice --version` before using examples from a newer checkout. For shell completions, run `diffslice completions --help`.
 
 </details>
@@ -81,12 +95,19 @@ Run one of these in your project. Replace `main` with the branch you plan to mer
 
 ### 2. Choose the review boundaries
 
-In a trusted repository, compare options, save the selected plan, then inspect the second slice if the plan contains one. Keep plan and report files outside your repository when working with untracked files.
+In a trusted project, save **one** plan using the same source you picked in step 1. Keep plan and report files outside your repository. For static inspection, append `--no-verify` to your selected command.
+
+| Input | Save your plan |
+| --- | --- |
+| Committed feature | `diffslice plan main..HEAD --strategy review --save-plan ../invoice.json` |
+| Staged | `diffslice plan --staged --strategy review --save-plan ../invoice.json` |
+| All working changes | `diffslice plan --uncommitted --strategy review --save-plan ../invoice.json` |
+| Exclude new untracked files | `diffslice plan --uncommitted --no-untracked --strategy review --save-plan ../invoice.json` |
+
+To compare strategies first, replace `--strategy review --save-plan ../invoice.json` with `--compare` in that row. Inspect the saved result.
 
 ```sh
-diffslice plan main..HEAD --compare
-diffslice plan main..HEAD --strategy review --save-plan ../invoice.json
-diffslice explain --from-plan ../invoice.json --slice 2
+diffslice explain --from-plan ../invoice.json --slice 1
 diffslice report --from-plan ../invoice.json --format html --output ../invoice.html
 ```
 
@@ -102,7 +123,7 @@ diffslice report --from-plan ../invoice.json --format html --output ../invoice.h
 <summary>Edit the plan in your terminal</summary>
 
 ```sh
-diffslice plan main..HEAD -i --save-plan ../invoice.json
+diffslice plan main..HEAD -i --save-plan ../interactive.json
 ```
 
 | Keys | Action |
@@ -119,6 +140,8 @@ Moving changes invalidates the previous check. In `plan -i`, Enter only accepts 
 
 ### 3. Preview, then create local branches
 
+Want to open PRs? Follow [the GitHub publishing path](docs/first-stack.md#open-a-github-stack) **before** creating branches with this prefix.
+
 ```sh
 diffslice apply --from-plan ../invoice.json --prefix slice/invoice --dry-run
 ```
@@ -130,9 +153,11 @@ diffslice apply --from-plan ../invoice.json --prefix slice/invoice --print-stack
 diffslice stack status
 ```
 
+View the local chain with `diffslice stack dashboard --prefix slice/invoice --base main`. Add `--github OWNER/REPO` to check remote PRs and spot mismatched tips or bases.
+
 The default output is a local Git stack. Your feature branch stays in place. To create a single branch with one commit per slice, choose `--emit commits --branch invoice-series` instead. Neither local mode opens a pull request.
 
-To check the result yourself, compare the feature tip with the actual last branch. For the unfiltered invoice example, `git diff --exit-code HEAD slice/invoice/03-api` should produce no diff and exit with code 0.
+For staged or uncommitted inputs, compare the effective tree in the report with `git rev-parse "slice/invoice/03-api^{tree}"`, replacing the example with your last branch. For committed inputs, compare the feature tip with the actual last branch. For the unfiltered invoice example, `git diff --exit-code HEAD slice/invoice/03-api` should produce no diff and exit with code 0.
 
 If verification is incomplete, configure a check for the affected code. For a deliberately static local stack, add `--no-verify` to **both** the preview and write commands. Static submission with `--submit` is blocked.
 
@@ -174,6 +199,8 @@ Notice the two large core slices. The 800-line budget is a target, and the plann
 Remove `--no-verify` to see how Cargo affects the grouping. A function signature can change without introducing a new import. The compiler may be the first tool to discover that a caller must move with its definition. See the [benchmark methodology](BENCHMARKS.md) for the distinction between static and checked runs.
 
 ## Review fixes
+
+Record your original branch before detaching. After absorbing a change run `diffslice recover` and follow the [return checklist](docs/recovery.md#returning-from-absorb) before switching away.
 
 Suppose a reviewer asks for a rounding fix in layer 02. Start with a clean worktree. Use the **actual top branch** from the stack output, even when the fix belongs to an earlier layer.
 
@@ -264,7 +291,7 @@ diffslice verify main slice/invoice/01-types slice/invoice/02-core slice/invoice
 
 Use a command that expresses what you want to prove. To run a Rust test suite for the planned layers, use `diffslice plan main..HEAD --verify-cmd "cargo test --locked"`. For large new files, try `--split-new-files` to allow splitting at declaration boundaries.
 
-A repository can define [shared preferences](src/config.rs) in `.diffslice.toml`. This example keeps related protocol definitions together and defines a check for the billing service.
+A repository can define [shared preferences](docs/configuration.md) in `.diffslice.toml`. This example keeps related protocol definitions together and defines a check for the billing service.
 
 ```toml
 max_loc = 300
@@ -312,7 +339,7 @@ A useful first request for an agent is *“Plan my staged changes, show the chec
 
 The GitHub Action uses the pull request's base and head revisions. By default it writes a static plan to the job summary. Fork pull requests stay in this mode. For trusted same-repository pull requests, compiler checks and bot comments are separate opt-ins.
 
-The workflow below requires the `v0.5.1` release tag and its binary assets. The Action supports Linux x86-64 and macOS x86-64 or arm64 with Bash and Python 3.11+. Commenting also needs `gh` and write permission.
+This example stays pinned to the published [v0.5.1 Action](https://github.com/marketplace/actions/diffslice-pr-stack-plan) until the 0.6 binaries ship. The Action supports Linux x86-64 and macOS x86-64 or arm64 with Bash and Python 3.11+. Commenting also needs `gh` and write permission.
 
 ```yaml
 on: pull_request
@@ -331,6 +358,8 @@ jobs:
           no_verify: true
           post_comment: false
 ```
+
+**0.6 Action preview** · For a same-repository stack, set `stack_prefix: slice/invoice` on the **0.6** Action with `pull-requests: read`. This adds a table of connected open PRs to the job summary. The option is disabled by default. See [dashboard permissions and behavior](docs/first-stack.md#github-actions-dashboard).
 
 For an enforceable rule, run `diffslice check main..HEAD` in a trusted checkout. The command evaluates a fresh plan using the repository's `.diffslice.toml` policy. A failing rule returns exit code `2`.
 

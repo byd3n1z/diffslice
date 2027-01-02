@@ -88,7 +88,9 @@ jobs:
       - uses: actions/upload-artifact@v6
         with:
           name: release-${{ matrix.target }}
-          path: dist/diffslice-*.${{ matrix.archive }}
+          path: |
+            dist/diffslice-*.${{ matrix.archive }}
+            dist/diffslice.json
           if-no-files-found: error
 
   release:
@@ -164,6 +166,9 @@ jobs:
             grep -Fq "$(sha256sum "$archive" | cut -d' ' -f1)" diffslice.rb
           done
           test -s "diffslice-$GITHUB_REF_NAME-x86_64-pc-windows-msvc.zip"
+          win="diffslice-$GITHUB_REF_NAME-x86_64-pc-windows-msvc.zip"
+          test "$(jq -r '.architecture["64bit"].hash' diffslice.json)" = "$(sha256sum "$win" | cut -d' ' -f1)"
+          test "$(jq -r '.version' diffslice.json)" = "${GITHUB_REF_NAME#v}"
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:

@@ -1,6 +1,6 @@
 # Measuring DiffSlice
 
-The v0.5.0 test corpus is defined in [scripts/corpus.json](scripts/corpus.json). Full commit IDs identify the input pairs. A row in this manifest describes a test case, not a passing result. Historical timings below are not predictions for v0.5.0.
+The test corpus is defined in [scripts/corpus.json](scripts/corpus.json). Full commit IDs identify the input pairs. A row in this manifest describes a test case, not a passing result. The historical tables cover earlier versions.
 
 | Case | Revision pair | Prepared checkout | Independent check |
 |---|---|---|---|
@@ -8,6 +8,19 @@ The v0.5.0 test corpus is defined in [scripts/corpus.json](scripts/corpus.json).
 | zod | v3.22.3 → v3.22.4 | [Zod](https://github.com/colinhacks/zod), matching local dependencies, project compiler on PATH | `tsc --noEmit --pretty false -p configs/tsconfig.cjs.json` |
 | fastapi | 0.111.0 → 0.111.1 | [FastAPI](https://github.com/fastapi/fastapi), Python environment with matching test dependencies | `python -m pytest -q tests/test_application.py tests/test_annotated.py` |
 | gh | v2.57.0 → v2.58.0 | [GitHub CLI](https://github.com/cli/cli), Go toolchain and module cache populated | `go test -run=^$ <10 changed packages>` |
+
+## 0.6.0 Windows field checks
+
+One smoke run per profile on Windows 11 x64 using Git 2.56.1. Other tests ran concurrently. Durations in seconds describe this run only. Use the repeated-run protocol below to compare speed. The count in the final column applies independently to both checked profiles. Static runs checked the final tree only.
+
+| Project | Tool | Static layers | Static (s) | Checks, cache off (s) | Checks, cache on (s) | Independently checked layers |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| byd3n1z/diffslice | cargo 1.96.1 | 6 | 6.23 | 68.75 | 58.66 | 5/5 |
+| colinhacks/zod | Version 4.5.5 | 5 | 7.20 | 48.81 | 37.82 | 5/5 |
+| fastapi/fastapi | pytest 7.4.4 | 6 | 4.39 | 87.39 | 152.14 | 6/6 |
+| cli/cli | go version go1.22.6 windows/amd64 | 5 | 4.61 | 276.29 | 263.39 | 4/4 |
+
+Windows executable SHA-256: 9003322bdca1ae6b23fdaeedcc53dffbf60d4ee51109d4a6a3d61c232ac62115. Both checked modes produced the same ordered tree IDs on every project.
 
 ## Run a trusted checkout
 
